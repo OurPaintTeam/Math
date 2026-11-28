@@ -947,6 +947,27 @@ Matrix<> SparseQR::pseudoInverse(double damping) const {
     return pinv;
 }
 
+size_t SparseQR::checkedLeadingRank() const {
+    if (_r_csc_outer.size() != _n + 1)
+        throw std::runtime_error("Call qr() before accessing triangular factors.");
+    if (_leading_numerical_rank != _numerical_rank)
+        throw std::runtime_error("The numerical basis must occupy the leading block; use qrRankRevealing().");
+    return _numerical_rank;
+}
+
+std::vector<double> SparseQR::columnDependency(size_t column) const {
+    const size_t basisSize = checkedLeadingRank();
+    if (column < basisSize || column >= _n)
+        throw std::out_of_range("Dependency column must follow the leading numerical basis.");
+    std::vector<double> rhs(basisSize, 0.0), coefficients(basisSize, 0.0);
+    for (size_t index = _r_csc_outer[column]; index < _r_csc_outer[column + 1]; ++index)
+        if (_r_csc_inner[index] < basisSize) rhs[_r_csc_inner[index]] = _r_csc_val[index];
+    backsolveCSC(rhs.data(), coefficients.data(), basisSize, 1, 1, 1);
+    if (std::ranges::any_of(coefficients, [](double value) { return !std::isfinite(value); }))
+        throw std::runtime_error("Non-finite triangular solution.");
+    return coefficients;
+}
+
 size_t SparseQR::rank(double tol) const {
     if (_r_diag.empty()) {
         throw std::runtime_error("Call qr() before rank().");

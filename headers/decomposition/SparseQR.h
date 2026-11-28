@@ -84,6 +84,7 @@ private:
     void applyQtDense(double* data, size_t nrhs, size_t ld) const;
     void backsolveCSC(const double* rhs, double* x, size_t rank,
                       size_t nrhs, size_t ld_rhs, size_t ld_x) const;
+    size_t checkedLeadingRank() const;
 
 public:
     explicit SparseQR(const SparseMatrix<>& A);
@@ -112,6 +113,7 @@ public:
     Matrix<> solve(const Matrix<>& b, double damping = 1e-8) const;
     Matrix<> pseudoInverse(double damping = 1e-8) const;
     size_t rank(double tol = -1.0) const;
+    std::vector<double> columnDependency(size_t column) const;
 
     SparseMatrix<> A() const;
     const std::vector<size_t>& colsPermutation() const;
