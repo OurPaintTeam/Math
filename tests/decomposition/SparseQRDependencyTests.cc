@@ -74,4 +74,20 @@ TEST(SparseQRDependency, RejectsMissingFactorsAndNonDependentColumnIndices) {
     EXPECT_THROW(qr.columnDependency(2), std::out_of_range);
 }
 
+TEST(SparseQRDependency, StoredFactorSizeTracksFactorizationAndInvalidation) {
+    const SparseMatrix<> input{Matrix<>{{1, 0, 1}, {0, 1, 2}}};
+    SparseQR qr(input);
+    EXPECT_EQ(qr.factorNonZeros(), 0U);
+    qr.qrRankRevealing();
+    const auto triangular = qr.R();
+    std::size_t entries = 0;
+    for (std::size_t row = 0; row < triangular.rows_size(); ++row)
+        for (std::size_t column = 0; column < triangular.cols_size(); ++column)
+            entries += triangular(row, column) != 0;
+    EXPECT_EQ(qr.factorNonZeros(), entries);
+    EXPECT_GT(entries, 0U);
+    qr.setMatrix(input);
+    EXPECT_EQ(qr.factorNonZeros(), 0U);
+}
+
 } // namespace

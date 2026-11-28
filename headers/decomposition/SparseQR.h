@@ -115,6 +115,7 @@ public:
     size_t rank(double tol = -1.0) const;
     std::vector<double> columnDependency(size_t column) const;
     double leadingBlockReciprocalConditionBound() const;
+    [[nodiscard]] size_t factorNonZeros() const noexcept { return _r_csc_val.size(); }
 
     SparseMatrix<> A() const;
     const std::vector<size_t>& colsPermutation() const;
