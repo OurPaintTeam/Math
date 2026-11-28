@@ -3,10 +3,12 @@
 
 #include "Matrix.h"
 #include "SparseMatrix.h"
+#include <stdexcept>
 #include <vector>
 
 class SparseQR {
 private:
+    class FactorStorageBudget;
     SparseMatrix<> _A;
     mutable SparseMatrix<> _R_sparse;
     size_t _m = 0;
@@ -67,7 +69,7 @@ private:
     void analyzeStructure();
     void buildPermutedWorkspace();
     void buildColumnEliminationTree();
-    void factorizeNumeric(bool rankRevealing = false);
+    void factorizeNumeric(bool rankRevealing = false, FactorStorageBudget* budget = nullptr);
     void reorderFactorColumns(const std::vector<size_t>& columns);
     void clearFactorization();
     void resetAnalysis();
@@ -87,6 +89,11 @@ private:
     size_t checkedLeadingRank() const;
 
 public:
+    class StorageLimitExceeded : public std::length_error {
+    public:
+        StorageLimitExceeded() : std::length_error("Sparse QR factor storage limit exceeded.") {}
+    };
+
     explicit SparseQR(const SparseMatrix<>& A);
 
     SparseQR(const SparseQR& other);
@@ -101,6 +108,7 @@ public:
     void qr();
     // A P ~= Q R with independent columns first; preserves the ordinary qr() path.
     void qrRankRevealing();
+    void qrRankRevealingWithStorageLimit(size_t maximumBytes);
     void analyze();
     void factorize();
     void qr(const SparseMatrix<>& A);
@@ -116,6 +124,7 @@ public:
     std::vector<double> columnDependency(size_t column) const;
     double leadingBlockReciprocalConditionBound() const;
     [[nodiscard]] size_t factorNonZeros() const noexcept { return _r_csc_val.size(); }
+    [[nodiscard]] size_t factorStorageBytes() const noexcept;
 
     SparseMatrix<> A() const;
     const std::vector<size_t>& colsPermutation() const;
