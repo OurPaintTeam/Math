@@ -968,6 +968,27 @@ std::vector<double> SparseQR::columnDependency(size_t column) const {
     return coefficients;
 }
 
+double SparseQR::leadingBlockReciprocalConditionBound() const {
+    const size_t basisSize = checkedLeadingRank();
+    if (basisSize == 0) return 1;
+    std::vector<long double> rowNorms(basisSize, 0), inverseBounds(basisSize, 1);
+    for (size_t column = 0; column < basisSize; ++column)
+        for (size_t index = _r_csc_outer[column]; index < _r_csc_outer[column + 1]; ++index)
+            rowNorms[_r_csc_inner[index]] += std::abs(static_cast<long double>(_r_csc_val[index]));
+    for (size_t next = basisSize; next > 0; --next) {
+        const size_t column = next - 1;
+        const long double diagonal = std::abs(static_cast<long double>(_r_diag[column]));
+        if (diagonal == 0 || !std::isfinite(diagonal)) return 0;
+        inverseBounds[column] /= diagonal;
+        for (size_t index = _r_csc_outer[column]; index < _r_csc_outer[column + 1]; ++index)
+            if (_r_csc_inner[index] < column)
+                inverseBounds[_r_csc_inner[index]] += std::abs(static_cast<long double>(_r_csc_val[index])) * inverseBounds[column];
+    }
+    const long double conditionBound = std::ranges::max(rowNorms) * std::ranges::max(inverseBounds);
+    if (!std::isfinite(conditionBound) || conditionBound == 0) return 0;
+    return static_cast<double>(std::min(1.0L, 1 / conditionBound));
+}
+
 size_t SparseQR::rank(double tol) const {
     if (_r_diag.empty()) {
         throw std::runtime_error("Call qr() before rank().");

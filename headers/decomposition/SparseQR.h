@@ -114,6 +114,7 @@ public:
     Matrix<> pseudoInverse(double damping = 1e-8) const;
     size_t rank(double tol = -1.0) const;
     std::vector<double> columnDependency(size_t column) const;
+    double leadingBlockReciprocalConditionBound() const;
 
     SparseMatrix<> A() const;
     const std::vector<size_t>& colsPermutation() const;

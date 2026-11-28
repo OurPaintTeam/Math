@@ -24,13 +24,32 @@ TEST(SparseQRDependency, ReconstructsPermutedColumnsWithLateIndependentAndZeroCo
     qr.qrRankRevealing();
     ASSERT_EQ(qr.rank(), 2U);
     expectDependencies(qr, input);
+    EXPECT_GT(qr.leadingBlockReciprocalConditionBound(), 0);
 }
 
-TEST(SparseQRDependency, ZeroRankHasEmptyDependencies) {
+TEST(SparseQRDependency, ZeroRankHasEmptyDependenciesAndIdentityConditionConvention) {
     SparseQR qr{SparseMatrix<>(3, 4)};
     qr.qrRankRevealing();
     ASSERT_EQ(qr.rank(), 0U);
     for (size_t column = 0; column < 4; ++column) EXPECT_TRUE(qr.columnDependency(column).empty());
+    EXPECT_DOUBLE_EQ(qr.leadingBlockReciprocalConditionBound(), 1);
+}
+
+TEST(SparseQRDependency, DiagonalConditionBoundMatchesKnownConditionAndIsScaleInvariant) {
+    for (double scale : {1e-100, 1.0, 1e100}) {
+        Matrix<> input{{scale, 0}, {0, scale * 1e-4}};
+        SparseQR qr{SparseMatrix<>(input)};
+        qr.setPivotThreshold(scale * 1e-8);
+        qr.qrRankRevealing();
+        EXPECT_NEAR(qr.leadingBlockReciprocalConditionBound(), 1e-4, 1e-15);
+    }
+}
+
+TEST(SparseQRDependency, ConditionBoundAccountsForOffDiagonalCoupling) {
+    SparseQR qr{SparseMatrix<>(Matrix<>{{1, 10}, {0, 1}})};
+    qr.qrRankRevealing();
+    EXPECT_LE(qr.leadingBlockReciprocalConditionBound(), 1.0 / 121 + 1e-14);
+    EXPECT_GT(qr.leadingBlockReciprocalConditionBound(), 0);
 }
 
 TEST(SparseQRDependency, CopyAndNumericalUpdateUseTheirOwnFactors) {
@@ -49,6 +68,7 @@ TEST(SparseQRDependency, CopyAndNumericalUpdateUseTheirOwnFactors) {
 TEST(SparseQRDependency, RejectsMissingFactorsAndNonDependentColumnIndices) {
     SparseQR qr{SparseMatrix<>(Matrix<>{{1, 2}, {0, 0}})};
     EXPECT_THROW(qr.columnDependency(1), std::runtime_error);
+    EXPECT_THROW(qr.leadingBlockReciprocalConditionBound(), std::runtime_error);
     qr.qrRankRevealing();
     EXPECT_THROW(qr.columnDependency(0), std::out_of_range);
     EXPECT_THROW(qr.columnDependency(2), std::out_of_range);
