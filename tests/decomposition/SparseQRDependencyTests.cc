@@ -74,4 +74,4 @@ TEST(SparseQRDependency, RejectsMissingFactorsAndNonDependentColumnIndices) {
     EXPECT_THROW(qr.columnDependency(2), std::out_of_range);
 }
 
-}
+} // namespace
