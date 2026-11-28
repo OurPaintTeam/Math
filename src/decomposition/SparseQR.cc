@@ -64,6 +64,55 @@ std::vector<size_t> buildFallbackOrdering(
 
 } // namespace
 
+class SparseQR::FactorStorageBudget {
+    SparseQR& factor;
+    size_t limit;
+
+    size_t remainingBytes() const {
+        size_t remaining = limit;
+        const auto subtract = [&](size_t count, size_t width) {
+            if (count > remaining / width) throw StorageLimitExceeded{};
+            remaining -= count * width;
+        };
+        subtract(factor._r_csc_inner.capacity(), sizeof(size_t));
+        subtract(factor._r_csc_val.capacity(), sizeof(double));
+        subtract(factor._ref_idx.capacity(), sizeof(size_t));
+        subtract(factor._ref_val.capacity(), sizeof(double));
+        return remaining;
+    }
+
+    template<class T>
+    void reserveAdditional(std::vector<T>& values, size_t additional) {
+        if (additional > values.max_size() - values.size()) throw StorageLimitExceeded{};
+        const size_t required = values.size() + additional;
+        if (required <= values.capacity()) return;
+        const size_t available = remainingBytes() / sizeof(T);
+        if (required > available) throw StorageLimitExceeded{};
+        const size_t doubled = values.capacity() <= available / 2 ? values.capacity() * 2 : available;
+        values.reserve(std::max(required, doubled));
+    }
+
+public:
+    FactorStorageBudget(SparseQR& factor, size_t maximumBytes) : factor(factor), limit(maximumBytes) {
+        remainingBytes();
+    }
+
+    void appendR() {
+        reserveAdditional(factor._r_csc_inner, 1);
+        reserveAdditional(factor._r_csc_val, 1);
+    }
+
+    void appendReflector(size_t entries) {
+        reserveAdditional(factor._ref_idx, entries);
+        reserveAdditional(factor._ref_val, entries);
+    }
+
+    void reorder() const {
+        if (factor._r_csc_val.size() > remainingBytes() / (sizeof(size_t) + sizeof(double)))
+            throw StorageLimitExceeded{};
+    }
+};
+
 SparseQR::SparseQR(const SparseMatrix<>& A) {
     setMatrix(A);
 }
@@ -584,7 +633,7 @@ void SparseQR::reorderFactorColumns(const std::vector<size_t>& columns) {
     _r_csc_val = std::move(values);
 }
 
-void SparseQR::factorizeNumeric(bool rankRevealing) {
+void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget) {
     if (!_analyzed) {
         throw std::runtime_error("Call analyze() before factorize().");
     }
@@ -613,8 +662,10 @@ void SparseQR::factorizeNumeric(bool rankRevealing) {
     _r_diag.assign(_min_mn, 0.0);
 
     const size_t nnz_est = _workspace_val.size() * 2 + _min_mn;
-    _r_csc_inner.reserve(nnz_est);
-    _r_csc_val.reserve(nnz_est);
+    if (!budget) {
+        _r_csc_inner.reserve(nnz_est);
+        _r_csc_val.reserve(nnz_est);
+    }
 
     _factor_accumulator.assign(_m, 0.0);
     _factor_touched_marks.assign(_m, 0);
@@ -624,8 +675,10 @@ void SparseQR::factorizeNumeric(bool rankRevealing) {
     _factor_reflector_rows.clear();
     _factor_reflector_values.clear();
 
-    _ref_idx.reserve(_workspace_val.size() + _min_mn);
-    _ref_val.reserve(_workspace_val.size() + _min_mn);
+    if (!budget) {
+        _ref_idx.reserve(_workspace_val.size() + _min_mn);
+        _ref_val.reserve(_workspace_val.size() + _min_mn);
+    }
     _factor_reach.reserve(_min_mn);
     _factor_touched_rows.reserve(_m);
     _factor_reflector_rows.reserve(_m);
@@ -726,6 +779,7 @@ void SparseQR::factorizeNumeric(bool rankRevealing) {
             if (_factor_touched_marks[row] != stamp) continue;
             const double value = _factor_accumulator[row];
             if (std::abs(value) > drop_tolerance) {
+                if (budget) budget->appendR();
                 _r_csc_inner.push_back(row);
                 _r_csc_val.push_back(value);
             }
@@ -756,12 +810,14 @@ void SparseQR::factorizeNumeric(bool rankRevealing) {
                 _factor_reflector_values[0] = leading_value - alpha;
                 const double vtv = _factor_reflector_values[0] * _factor_reflector_values[0] + sqr_norm;
                 const double beta = (vtv == 0.0) ? 0.0 : 2.0 / vtv;
+                if (budget) budget->appendReflector(_factor_reflector_rows.size());
                 _ref_idx.insert(_ref_idx.end(), _factor_reflector_rows.begin(), _factor_reflector_rows.end());
                 _ref_val.insert(_ref_val.end(), _factor_reflector_values.begin(), _factor_reflector_values.end());
                 _ref_ptr[pivot + 1] = _ref_idx.size();
                 _ref_beta[pivot] = beta;
                 _r_diag[pivot] = alpha;
                 if (std::abs(alpha) > drop_tolerance) {
+                    if (budget) budget->appendR();
                     _r_csc_inner.push_back(pivot);
                     _r_csc_val.push_back(alpha);
                 }
@@ -793,6 +849,7 @@ void SparseQR::factorizeNumeric(bool rankRevealing) {
             _ref_ptr[index] = _ref_idx.size();
         _leading_numerical_rank = _numerical_rank;
         independent.insert(independent.end(), dependent.begin(), dependent.end());
+        if (budget) budget->reorder();
         reorderFactorColumns(independent);
     }
     _R_sparse = SparseMatrix<>();
@@ -820,6 +877,23 @@ void SparseQR::qrRankRevealing() {
     preprocessProblem();
     analyzeStructure();
     factorizeNumeric(true);
+}
+
+void SparseQR::qrRankRevealingWithStorageLimit(size_t maximumBytes) {
+    FactorStorageBudget budget(*this, maximumBytes);
+    preprocessProblem();
+    analyzeStructure();
+    try {
+        factorizeNumeric(true, &budget);
+    } catch (const StorageLimitExceeded&) {
+        clearFactorization();
+        throw;
+    }
+}
+
+size_t SparseQR::factorStorageBytes() const noexcept {
+    return (_r_csc_inner.capacity() + _ref_idx.capacity()) * sizeof(size_t)
+        + (_r_csc_val.capacity() + _ref_val.capacity()) * sizeof(double);
 }
 
 void SparseQR::analyze(const SparseMatrix<>& A) {
@@ -945,6 +1019,48 @@ Matrix<> SparseQR::pseudoInverse(double damping) const {
         }
     }
     return pinv;
+}
+
+size_t SparseQR::checkedLeadingRank() const {
+    if (_r_csc_outer.size() != _n + 1)
+        throw std::runtime_error("Call qr() before accessing triangular factors.");
+    if (_leading_numerical_rank != _numerical_rank)
+        throw std::runtime_error("The numerical basis must occupy the leading block; use qrRankRevealing().");
+    return _numerical_rank;
+}
+
+std::vector<double> SparseQR::columnDependency(size_t column) const {
+    const size_t basisSize = checkedLeadingRank();
+    if (column < basisSize || column >= _n)
+        throw std::out_of_range("Dependency column must follow the leading numerical basis.");
+    std::vector<double> rhs(basisSize, 0.0), coefficients(basisSize, 0.0);
+    for (size_t index = _r_csc_outer[column]; index < _r_csc_outer[column + 1]; ++index)
+        if (_r_csc_inner[index] < basisSize) rhs[_r_csc_inner[index]] = _r_csc_val[index];
+    backsolveCSC(rhs.data(), coefficients.data(), basisSize, 1, 1, 1);
+    if (std::ranges::any_of(coefficients, [](double value) { return !std::isfinite(value); }))
+        throw std::runtime_error("Non-finite triangular solution.");
+    return coefficients;
+}
+
+double SparseQR::leadingBlockReciprocalConditionBound() const {
+    const size_t basisSize = checkedLeadingRank();
+    if (basisSize == 0) return 1;
+    std::vector<long double> rowNorms(basisSize, 0), inverseBounds(basisSize, 1);
+    for (size_t column = 0; column < basisSize; ++column)
+        for (size_t index = _r_csc_outer[column]; index < _r_csc_outer[column + 1]; ++index)
+            rowNorms[_r_csc_inner[index]] += std::abs(static_cast<long double>(_r_csc_val[index]));
+    for (size_t next = basisSize; next > 0; --next) {
+        const size_t column = next - 1;
+        const long double diagonal = std::abs(static_cast<long double>(_r_diag[column]));
+        if (diagonal == 0 || !std::isfinite(diagonal)) return 0;
+        inverseBounds[column] /= diagonal;
+        for (size_t index = _r_csc_outer[column]; index < _r_csc_outer[column + 1]; ++index)
+            if (_r_csc_inner[index] < column)
+                inverseBounds[_r_csc_inner[index]] += std::abs(static_cast<long double>(_r_csc_val[index])) * inverseBounds[column];
+    }
+    const long double conditionBound = std::ranges::max(rowNorms) * std::ranges::max(inverseBounds);
+    if (!std::isfinite(conditionBound) || conditionBound == 0) return 0;
+    return static_cast<double>(std::min(1.0L, 1 / conditionBound));
 }
 
 size_t SparseQR::rank(double tol) const {
