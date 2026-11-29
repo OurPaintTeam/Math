@@ -319,18 +319,17 @@ bool operator!=(const SparseQR& A, const SparseQR& B) {
 
 double SparseQR::computeDefaultThreshold() const {
     const double eps = std::numeric_limits<double>::epsilon();
-    double max_col_norm = 0.0;
+    const double relative = 20.0 * static_cast<double>(_m + _n) * eps;
+    double threshold = 0.0;
+    bool nonzero = false;
     const auto& outer = _A.outerIndexData();
     const auto& values = _A.valueData();
     for (size_t col = 0; col < _n; ++col) {
         const auto norm = measureNorm(std::span<const double>(values).subspan(outer[col], outer[col + 1] - outer[col]));
-        max_col_norm = std::max(max_col_norm, norm.scale * norm.normalized);
+        nonzero |= norm.scale != 0;
+        threshold = std::max(threshold, (relative * norm.normalized) * norm.scale);
     }
-    if (max_col_norm == 0.0) {
-        max_col_norm = 1.0;
-    }
-
-    return (20.0 * static_cast<double>(_m + _n) * eps) * max_col_norm;
+    return nonzero ? threshold : relative;
 }
 
 double SparseQR::resolvePivotThreshold() const {
@@ -668,6 +667,10 @@ void SparseQR::reorderFactorColumns(const std::vector<size_t>& columns) {
 void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget) {
     if (!_analyzed) {
         throw std::runtime_error("Call analyze() before factorize().");
+    }
+    if (std::ranges::any_of(_workspace_val, [](double value) { return !std::isfinite(value); })) {
+        clearFactorization();
+        throw std::invalid_argument("Sparse QR requires finite matrix entries.");
     }
 
     _ref_ptr.assign(_min_mn + 1, 0);

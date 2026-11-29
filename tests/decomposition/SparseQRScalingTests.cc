@@ -105,4 +105,38 @@ TEST(SparseQRScaling, UnrepresentableColumnNormRejectsPartialFactorsAndAllowsRet
     EXPECT_NEAR(std::abs(factor.R()(0, 0)), 5, 1e-14);
 }
 
+TEST(SparseQRScaling, NonfiniteUpperEntriesCannotBeSilentlyDropped) {
+    for (double value : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        for (bool explicitThreshold : {false, true}) {
+            SparseQR factor{SparseMatrix<>(Matrix<>{{1, value}, {0, 1}})};
+            if (explicitThreshold) factor.setPivotThreshold(0);
+            EXPECT_THROW(factor.qrRankRevealing(), std::invalid_argument);
+            EXPECT_EQ(factor.factorNonZeros(), 0U);
+            EXPECT_THROW(factor.rank(), std::runtime_error);
+            factor.setMatrix(SparseMatrix<>(Matrix<>{{1, 2}, {0, 1}}));
+            factor.qr();
+            EXPECT_EQ(factor.rank(), 2U);
+        }
+    }
+}
+
+TEST(SparseQRScaling, FiniteThresholdDoesNotRequireARepresentableWholeInputColumnNorm) {
+    const double largest = std::numeric_limits<double>::max();
+    const Matrix<> input{{1, largest}, {0, largest}};
+    for (bool revealing : {false, true}) {
+        SparseQR factor{SparseMatrix<>(input)};
+        if (revealing) {
+            factor.setPivotThreshold(0);
+            factor.qrRankRevealing();
+        } else factor.qr();
+        const auto reconstructed = factor.Q() * factor.R();
+        for (size_t column = 0; column < input.cols_size(); ++column)
+            for (size_t row = 0; row < input.rows_size(); ++row) {
+                ASSERT_TRUE(std::isfinite(reconstructed(row, column)));
+                const double expected = input(row, factor.colsPermutation()[column]);
+                EXPECT_NEAR(reconstructed(row, column) / largest, expected / largest, 3e-15);
+            }
+    }
+}
+
 } // namespace
