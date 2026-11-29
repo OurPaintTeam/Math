@@ -4,11 +4,47 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace {
+
+struct ScaledNorm {
+    double scale = 0;
+    double normalized = 0;
+};
+
+ScaledNorm measureNorm(std::span<const double> values) {
+    ScaledNorm result;
+    for (double value : values) {
+        if (!std::isfinite(value)) return {std::abs(value), 1};
+        result.scale = std::max(result.scale, std::abs(value));
+    }
+    if (result.scale == 0) return result;
+    double squares = 0;
+    for (double value : values) {
+        const double normalized = value / result.scale;
+        squares += normalized * normalized;
+    }
+    result.normalized = std::sqrt(squares);
+    return result;
+}
+
+template<class Read, class Write>
+void applyScaledReflector(std::span<const size_t> rows, std::span<const double> values,
+    double beta, Read read, Write write) {
+    double inputScale = 0;
+    for (size_t row : rows) inputScale = std::max(inputScale, std::abs(read(row)));
+    if (inputScale == 0) return;
+    double scale = 0;
+    for (size_t index = 0; index < rows.size(); ++index)
+        scale += values[index] * (read(rows[index]) / inputScale);
+    scale *= beta;
+    for (size_t index = 0; index < rows.size(); ++index)
+        write(rows[index], inputScale * (read(rows[index]) / inputScale - scale * values[index]));
+}
 
 size_t findRoot(size_t index, std::vector<size_t>& parent) {
     size_t p = parent[index];
@@ -283,22 +319,18 @@ bool operator!=(const SparseQR& A, const SparseQR& B) {
 
 double SparseQR::computeDefaultThreshold() const {
     const double eps = std::numeric_limits<double>::epsilon();
-    std::vector<double> col_norm_sq(_n, 0.0);
-    for (size_t col = 0; col < _n; ++col) {
-        for (SparseMatrix<>::InnerIterator it(_A, col); it; ++it) {
-            col_norm_sq[col] += it.value() * it.value();
-        }
-    }
-
     double max_col_norm = 0.0;
-    for (double sq_norm : col_norm_sq) {
-        max_col_norm = std::max(max_col_norm, std::sqrt(sq_norm));
+    const auto& outer = _A.outerIndexData();
+    const auto& values = _A.valueData();
+    for (size_t col = 0; col < _n; ++col) {
+        const auto norm = measureNorm(std::span<const double>(values).subspan(outer[col], outer[col + 1] - outer[col]));
+        max_col_norm = std::max(max_col_norm, norm.scale * norm.normalized);
     }
     if (max_col_norm == 0.0) {
         max_col_norm = 1.0;
     }
 
-    return 20.0 * static_cast<double>(_m + _n) * max_col_norm * eps;
+    return (20.0 * static_cast<double>(_m + _n) * eps) * max_col_norm;
 }
 
 double SparseQR::resolvePivotThreshold() const {
@@ -643,6 +675,10 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
     _ref_val.clear();
     _ref_beta.assign(_min_mn, 0.0);
     _factorization_threshold = resolvePivotThreshold();
+    if (!std::isfinite(_factorization_threshold)) {
+        clearFactorization();
+        throw std::overflow_error("Sparse QR numerical scale is not representable.");
+    }
     _numerical_rank = 0;
     _leading_numerical_rank = 0;
     _col_map.clear();
@@ -763,6 +799,19 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
             }
 
             const double scale = beta * dot;
+            if (!std::isfinite(scale)) {
+                for (size_t p = 0; p < rlen; ++p) {
+                    const size_t row = ridx[p];
+                    if (_factor_touched_marks[row] != stamp) {
+                        _factor_touched_marks[row] = stamp;
+                        _factor_touched_rows.push_back(row);
+                    }
+                }
+                applyScaledReflector(std::span(ridx, rlen), std::span(rval, rlen), beta,
+                    [&](size_t row) { return _factor_accumulator[row]; },
+                    [&](size_t row, double value) { _factor_accumulator[row] = value; });
+                continue;
+            }
             for (size_t p = 0; p < rlen; ++p) {
                 const size_t row = ridx[p];
                 if (_factor_touched_marks[row] != stamp) {
@@ -787,7 +836,6 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
 
         if (pivot < _min_mn) {
             double leading_value = _factor_accumulator[pivot];
-            double sqr_norm = 0.0;
             _factor_reflector_rows.clear();
             _factor_reflector_values.clear();
             _factor_reflector_rows.push_back(pivot);
@@ -802,14 +850,21 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
                 }
                 _factor_reflector_rows.push_back(row);
                 _factor_reflector_values.push_back(value);
-                sqr_norm += value * value;
             }
-            const double norm = std::sqrt(leading_value * leading_value + sqr_norm);
+            const auto scaled = measureNorm(_factor_reflector_values);
+            const double norm = scaled.scale * scaled.normalized;
+            if (!std::isfinite(norm)) {
+                clearFactorization();
+                throw std::overflow_error("Sparse QR column norm is not representable.");
+            }
             if (norm > 0.0 && (!rankRevealing || norm >= _factorization_threshold)) {
                 const double alpha = (leading_value >= 0.0) ? -norm : norm;
-                _factor_reflector_values[0] = leading_value - alpha;
-                const double vtv = _factor_reflector_values[0] * _factor_reflector_values[0] + sqr_norm;
-                const double beta = (vtv == 0.0) ? 0.0 : 2.0 / vtv;
+                const double leading = leading_value / scaled.scale;
+                const double denominator = leading_value >= 0.0
+                    ? leading + scaled.normalized : leading - scaled.normalized;
+                for (double& value : _factor_reflector_values) value = (value / scaled.scale) / denominator;
+                _factor_reflector_values[0] = 1.0;
+                const double beta = 1.0 + std::abs(leading) / scaled.normalized;
                 if (budget) budget->appendReflector(_factor_reflector_rows.size());
                 _ref_idx.insert(_ref_idx.end(), _factor_reflector_rows.begin(), _factor_reflector_rows.end());
                 _ref_val.insert(_ref_val.end(), _factor_reflector_values.begin(), _factor_reflector_values.end());
