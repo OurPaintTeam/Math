@@ -842,14 +842,23 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
         }
 
         const size_t r_limit = std::min(pivot, _min_mn);
-        for (size_t row = 0; row < r_limit; ++row) {
-            if (_factor_touched_marks[row] != stamp) continue;
+        const auto appendRValue = [&](size_t row) {
             const double value = _factor_accumulator[row];
             if (std::abs(value) > drop_tolerance) {
                 if (budget) budget->appendR();
                 _r_csc_inner.push_back(row);
                 _r_csc_val.push_back(value);
             }
+        };
+        if (_factor_touched_rows.size() < r_limit / 4) {
+            _factor_reach.clear();
+            for (size_t row : _factor_touched_rows)
+                if (row < r_limit) _factor_reach.push_back(row);
+            std::ranges::sort(_factor_reach);
+            for (size_t row : _factor_reach) appendRValue(row);
+        } else {
+            for (size_t row = 0; row < r_limit; ++row)
+                if (_factor_touched_marks[row] == stamp) appendRValue(row);
         }
 
         if (pivot < _min_mn) {
