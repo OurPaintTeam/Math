@@ -46,6 +46,21 @@ void applyScaledReflector(std::span<const size_t> rows, std::span<const double> 
         write(rows[index], inputScale * (read(rows[index]) / inputScale - scale * values[index]));
 }
 
+template<class Read, class Write>
+void applyReflectorToColumn(std::span<const size_t> rows, std::span<const double> values,
+    double beta, Read read, Write write) {
+    double dot = 0;
+    for (size_t index = 0; index < rows.size(); ++index) dot += values[index] * read(rows[index]);
+    if (dot == 0) return;
+    const double scale = beta * dot;
+    if (!std::isfinite(scale)) {
+        applyScaledReflector(rows, values, beta, read, write);
+        return;
+    }
+    for (size_t index = 0; index < rows.size(); ++index)
+        write(rows[index], read(rows[index]) - scale * values[index]);
+}
+
 size_t findRoot(size_t index, std::vector<size_t>& parent) {
     size_t p = parent[index];
     size_t gp = parent[p];
@@ -1149,6 +1164,7 @@ const std::vector<size_t>& SparseQR::colsPermutation() const {
 }
 
 Matrix<> SparseQR::applyQ(const Matrix<>& B) const {
+    if (_r_diag.empty()) throw std::runtime_error("Call qr() before applyQ().");
     if (B.rows_size() != _A.rows_size()) {
         throw std::invalid_argument("applyQ: matrix rows must match A rows.");
     }
@@ -1165,23 +1181,16 @@ Matrix<> SparseQR::applyQ(const Matrix<>& B) const {
         const double* rval = _ref_val.data() + rstart;
         const size_t rlen = rend - rstart;
         for (size_t j = 0; j < result.cols_size(); ++j) {
-            double dot = 0.0;
-            for (size_t p = 0; p < rlen; ++p) {
-                dot += rval[p] * result(ridx[p], j);
-            }
-            if (dot == 0.0) {
-                continue;
-            }
-            const double scale = beta * dot;
-            for (size_t p = 0; p < rlen; ++p) {
-                result(ridx[p], j) -= scale * rval[p];
-            }
+            applyReflectorToColumn(std::span(ridx, rlen), std::span(rval, rlen), beta,
+                [&](size_t row) { return result(row, j); },
+                [&](size_t row, double value) { result(row, j) = value; });
         }
     }
     return result;
 }
 
 Matrix<> SparseQR::applyQt(const Matrix<>& B) const {
+    if (_r_diag.empty()) throw std::runtime_error("Call qr() before applyQt().");
     if (B.rows_size() != _A.rows_size()) {
         throw std::invalid_argument("applyQt: matrix rows must match A rows.");
     }
@@ -1197,17 +1206,9 @@ Matrix<> SparseQR::applyQt(const Matrix<>& B) const {
         const double* rval = _ref_val.data() + rstart;
         const size_t rlen = rend - rstart;
         for (size_t j = 0; j < result.cols_size(); ++j) {
-            double dot = 0.0;
-            for (size_t p = 0; p < rlen; ++p) {
-                dot += rval[p] * result(ridx[p], j);
-            }
-            if (dot == 0.0) {
-                continue;
-            }
-            const double scale = beta * dot;
-            for (size_t p = 0; p < rlen; ++p) {
-                result(ridx[p], j) -= scale * rval[p];
-            }
+            applyReflectorToColumn(std::span(ridx, rlen), std::span(rval, rlen), beta,
+                [&](size_t row) { return result(row, j); },
+                [&](size_t row, double value) { result(row, j) = value; });
         }
     }
     return result;
@@ -1224,15 +1225,9 @@ void SparseQR::applyQtDense(double* data, size_t nrhs, size_t ld) const {
         const size_t rlen = rend - rstart;
 
         for (size_t j = 0; j < nrhs; ++j) {
-            double dot = 0.0;
-            for (size_t p = 0; p < rlen; ++p) {
-                dot += rval[p] * data[ridx[p] * ld + j];
-            }
-            if (dot == 0.0) continue;
-            const double scale = beta * dot;
-            for (size_t p = 0; p < rlen; ++p) {
-                data[ridx[p] * ld + j] -= scale * rval[p];
-            }
+            applyReflectorToColumn(std::span(ridx, rlen), std::span(rval, rlen), beta,
+                [&](size_t row) { return data[row * ld + j]; },
+                [&](size_t row, double value) { data[row * ld + j] = value; });
         }
     }
 }

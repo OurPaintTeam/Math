@@ -80,8 +80,6 @@ private:
         const std::vector<std::vector<double>>& r_column_values) const;
     void buildSparseRFromCSC() const;
 
-    Matrix<> applyQ(const Matrix<>& B) const;
-    Matrix<> applyQt(const Matrix<>& B) const;
     Matrix<> solveUpperTriangular(const Matrix<>& rhs, size_t effective_rank) const;
     void applyQtDense(double* data, size_t nrhs, size_t ld) const;
     void backsolveCSC(const double* rhs, double* x, size_t rank,
@@ -119,6 +117,8 @@ public:
     void setPivotThreshold(double threshold);
     void setNumericPivotingEnabled(bool enabled);
     Matrix<> solve(const Matrix<>& b, double damping = 1e-8) const;
+    Matrix<> applyQ(const Matrix<>& B) const;
+    Matrix<> applyQt(const Matrix<>& B) const;
     Matrix<> pseudoInverse(double damping = 1e-8) const;
     size_t rank(double tol = -1.0) const;
     std::vector<double> columnDependency(size_t column) const;
