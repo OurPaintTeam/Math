@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -297,6 +299,56 @@ void appendReachPath(
         reach.begin() + static_cast<std::ptrdiff_t>(begin),
         reach.end());
 }
+
+class NumericReach {
+    size_t limit;
+    std::vector<size_t> firstRows;
+    std::vector<size_t> parents;
+    std::vector<size_t> representatives;
+
+    void join(size_t row, size_t column) {
+        const size_t first = firstRows[row];
+        if (first == limit) {
+            firstRows[row] = column;
+            return;
+        }
+        const size_t root = findRoot(first, representatives);
+        if (root == column) return;
+        parents[root] = column;
+        representatives[root] = column;
+    }
+
+public:
+    NumericReach(std::span<const size_t> originalFirstRows, std::span<const size_t> originalParents,
+        size_t rank, size_t limit)
+        : limit(limit), firstRows(originalFirstRows.size(), limit), parents(limit, limit), representatives(limit) {
+        std::iota(representatives.begin(), representatives.end(), size_t{0});
+        for (size_t row = 0; row < firstRows.size(); ++row)
+            if (originalFirstRows[row] < rank) firstRows[row] = originalFirstRows[row];
+        for (size_t column = 0; column < rank; ++column) {
+            if (originalParents[column] < rank) {
+                parents[column] = originalParents[column];
+                representatives[column] = originalParents[column];
+            }
+        }
+    }
+
+    void collect(std::span<const size_t> rows, size_t pivot, std::vector<size_t>& marks,
+        size_t stamp, std::vector<size_t>& reach) const {
+        reach.clear();
+        const auto visit = [&](size_t row) {
+            appendReachPath(firstRows[row], pivot, limit, parents, marks, stamp, reach);
+        };
+        for (size_t row : rows) visit(row);
+        if (!std::ranges::is_sorted(reach, std::greater{}))
+            std::ranges::sort(reach, std::greater{});
+    }
+
+    void append(std::span<const size_t> rows, size_t pivot) {
+        for (size_t row : rows) join(row, pivot);
+        join(pivot, pivot);
+    }
+};
 
 std::vector<size_t> buildFallbackOrdering(
     const std::vector<size_t>& zero_cols,
@@ -1004,6 +1056,7 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
 
     const bool allowDenseAccumulator = _min_mn > 8 && _m >= minimumContiguousReflectorSize;
     bool leading_block_is_full_rank = true;
+    std::optional<NumericReach> numericReach;
     size_t stamp = 1;
 
     for (size_t col = 0; col < _n; ++col, ++stamp) {
@@ -1035,16 +1088,14 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
             _factor_accumulator[row] = value;
 
             const size_t start = _first_row_elt[row];
-            if (start < _min_mn && start < col) {
+            if (!numericReach && start < _min_mn && start < col) {
                 appendReachPath(start, col, _min_mn, _etree, _factor_marks, stamp, _factor_reach);
             }
         }
 
-        if (rankRevealing && pivot != col) {
-            _factor_reach.clear();
-            for (size_t previous = pivot; previous > 0; --previous)
-                _factor_reach.push_back(previous - 1);
-        }
+        if (numericReach)
+            numericReach->collect(std::span(_workspace_inner).subspan(col_begin, col_end - col_begin),
+                pivot, _factor_marks, stamp, _factor_reach);
 
         const bool denseAccumulator = allowDenseAccumulator
             && useDenseAccumulator(_factor_reach, _ref_ptr, _m, reach_stop);
@@ -1133,7 +1184,13 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
             }
         }
 
-        if (rankRevealing) (accepted ? independent : dependent).push_back(col);
+        if (rankRevealing) {
+            (accepted ? independent : dependent).push_back(col);
+            if (numericReach && accepted)
+                numericReach->append(std::span(_workspace_inner).subspan(col_begin, col_end - col_begin), pivot);
+            else if (!numericReach && !accepted && col + 1 < _n)
+                numericReach.emplace(_first_row_elt, _etree, pivot, _min_mn);
+        }
         for (size_t row : _factor_touched_rows) {
             _factor_accumulator[row] = 0.0;
         }
