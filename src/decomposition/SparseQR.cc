@@ -13,6 +13,7 @@
 namespace {
 
 constexpr size_t minimumContiguousReflectorSize = 16;
+constexpr size_t minimumRowPlanningSize = 16;
 
 struct ScaledNorm {
     double scale = 0;
@@ -159,6 +160,112 @@ void sortReflectorRows(std::vector<size_t>& rows, std::vector<double>& values,
     for (size_t index = 0; index < rows.size(); ++index) values[index] = accumulator[rows[index]];
 }
 
+std::vector<size_t> makeRowSwaps(std::span<const size_t> ordered,
+    std::vector<std::pair<size_t, size_t>>& swaps) {
+    const size_t rows = ordered.size();
+    std::vector<size_t> current(rows), positions(rows);
+    std::iota(current.begin(), current.end(), size_t{0});
+    std::iota(positions.begin(), positions.end(), size_t{0});
+    swaps.clear();
+    for (size_t row = 0; row < rows; ++row) {
+        const size_t next = positions[ordered[row]];
+        if (next == row) continue;
+        swaps.emplace_back(row, next);
+        std::swap(current[row], current[next]);
+        positions[current[row]] = row;
+        positions[current[next]] = next;
+    }
+    return positions;
+}
+
+bool hasCompleteDiagonal(std::span<const size_t> offsets, std::span<const size_t> indices,
+    std::span<const size_t> columnOrder, size_t rows) {
+    if (rows != columnOrder.size()) return false;
+    for (size_t column = 0; column < columnOrder.size(); ++column) {
+        const auto rowsInColumn = indices.subspan(offsets[column], offsets[column + 1] - offsets[column]);
+        if (std::ranges::find(rowsInColumn, columnOrder[column]) == rowsInColumn.end()) return false;
+    }
+    return true;
+}
+
+std::vector<size_t> matchRowsToColumns(std::span<const size_t> offsets,
+    std::span<const size_t> indices, std::span<const size_t> degrees, std::span<const size_t> columnOrder, size_t pivots,
+    std::vector<std::pair<size_t, size_t>>& swaps, std::span<const unsigned char> deferred) {
+    const size_t rows = degrees.size();
+    const bool diagonal = hasCompleteDiagonal(offsets, indices, columnOrder, rows);
+    std::vector<size_t> ordered(rows, rows);
+    std::vector<bool> used(rows, false);
+    for (size_t column = 0; column < pivots; ++column) {
+        size_t selected = diagonal ? columnOrder[column] : rows;
+        for (size_t index = offsets[column]; !diagonal && index < offsets[column + 1]; ++index) {
+            const size_t row = indices[index];
+            if (!used[row] && (selected == rows || degrees[row] < degrees[selected]
+                || (degrees[row] == degrees[selected] && row < selected))) selected = row;
+        }
+        if (selected == rows) continue;
+        ordered[column] = selected;
+        used[selected] = true;
+    }
+    size_t unused = 0;
+    unsigned char pass = 0;
+    for (size_t& row : ordered) {
+        if (row != rows) continue;
+        while (unused < rows && (used[unused] || deferred[unused] != pass)) ++unused;
+        if (unused == rows) {
+            pass = 1;
+            unused = 0;
+            while (used[unused] || deferred[unused] != pass) ++unused;
+        }
+        row = unused;
+        used[unused] = true;
+    }
+    return makeRowSwaps(ordered, swaps);
+}
+
+template<class Swap>
+void permuteRows(std::span<const std::pair<size_t, size_t>> swaps, bool reverse, Swap swap) {
+    if (reverse) {
+        for (size_t index = swaps.size(); index > 0; --index) {
+            const auto [first, second] = swaps[index - 1];
+            swap(first, second);
+        }
+    } else {
+        for (const auto [first, second] : swaps) swap(first, second);
+    }
+}
+
+struct PlaneRotation {
+    double cosine = 1;
+    double sine = 0;
+    double norm = 0;
+};
+
+PlaneRotation makePlaneRotation(double first, double second) {
+    const double scale = std::max(std::abs(first), std::abs(second));
+    if (scale == 0) return {};
+    first /= scale;
+    second /= scale;
+    const double norm = std::hypot(first, second);
+    return {first / norm, second / norm, scale * norm};
+}
+
+template<class Pair, class Access>
+void applyPrivateRows(std::span<const Pair> pairs, std::span<const double> values,
+    size_t columns, bool inverse, Access access) {
+    for (const auto& pair : pairs) {
+        const auto rotation = makePlaneRotation(values[pair.firstValue], values[pair.secondValue]);
+        if (rotation.norm == 0) continue;
+        const double cosine = rotation.cosine;
+        const double sine = inverse ? -rotation.sine : rotation.sine;
+        for (size_t column = 0; column < columns; ++column) {
+            const double first = access(pair.firstRow, column);
+            const double second = access(pair.secondRow, column);
+            access(pair.firstRow, column) = cosine * first + sine * second;
+            access(pair.secondRow, column) = cosine * second - sine * first;
+        }
+    }
+}
+
 size_t findRoot(size_t index, std::vector<size_t>& parent) {
     size_t p = parent[index];
     size_t gp = parent[p];
@@ -272,7 +379,8 @@ SparseQR::SparseQR(const SparseQR& other)
       _numerical_rank(other._numerical_rank), _leading_numerical_rank(other._leading_numerical_rank),
       _ref_ptr(other._ref_ptr), _ref_idx(other._ref_idx), _ref_val(other._ref_val),
       _ref_beta(other._ref_beta), _col_counts(other._col_counts), _zero_cols(other._zero_cols),
-      _active_cols(other._active_cols), _perm(other._perm), _perm_inv(other._perm_inv),
+      _active_cols(other._active_cols), _perm(other._perm), _perm_inv(other._perm_inv), _row_swaps(other._row_swaps),
+      _private_row_pairs(other._private_row_pairs),
       _workspace_outer(other._workspace_outer), _workspace_inner(other._workspace_inner),
       _workspace_val(other._workspace_val), _etree(other._etree), _first_row_elt(other._first_row_elt),
       _r_csc_outer(other._r_csc_outer), _r_csc_inner(other._r_csc_inner),
@@ -300,7 +408,8 @@ SparseQR::SparseQR(SparseQR&& other) noexcept
       _ref_idx(std::move(other._ref_idx)), _ref_val(std::move(other._ref_val)),
       _ref_beta(std::move(other._ref_beta)), _col_counts(std::move(other._col_counts)),
       _zero_cols(std::move(other._zero_cols)), _active_cols(std::move(other._active_cols)),
-      _perm(std::move(other._perm)), _perm_inv(std::move(other._perm_inv)),
+      _perm(std::move(other._perm)), _perm_inv(std::move(other._perm_inv)), _row_swaps(std::move(other._row_swaps)),
+      _private_row_pairs(std::move(other._private_row_pairs)),
       _workspace_outer(std::move(other._workspace_outer)), _workspace_inner(std::move(other._workspace_inner)),
       _workspace_val(std::move(other._workspace_val)), _etree(std::move(other._etree)),
       _first_row_elt(std::move(other._first_row_elt)),
@@ -342,6 +451,8 @@ SparseQR& SparseQR::operator=(const SparseQR& other) {
     std::swap(_active_cols, temp._active_cols);
     std::swap(_perm, temp._perm);
     std::swap(_perm_inv, temp._perm_inv);
+    std::swap(_row_swaps, temp._row_swaps);
+    std::swap(_private_row_pairs, temp._private_row_pairs);
     std::swap(_workspace_outer, temp._workspace_outer);
     std::swap(_workspace_inner, temp._workspace_inner);
     std::swap(_workspace_val, temp._workspace_val);
@@ -392,6 +503,8 @@ SparseQR& SparseQR::operator=(SparseQR&& other) noexcept {
     std::swap(_active_cols, temp._active_cols);
     std::swap(_perm, temp._perm);
     std::swap(_perm_inv, temp._perm_inv);
+    std::swap(_row_swaps, temp._row_swaps);
+    std::swap(_private_row_pairs, temp._private_row_pairs);
     std::swap(_workspace_outer, temp._workspace_outer);
     std::swap(_workspace_inner, temp._workspace_inner);
     std::swap(_workspace_val, temp._workspace_val);
@@ -476,6 +589,8 @@ void SparseQR::resetAnalysis() {
     _active_cols.clear();
     _perm.clear();
     _perm_inv.clear();
+    _row_swaps.clear();
+    _private_row_pairs.clear();
     _workspace_outer.clear();
     _workspace_inner.clear();
     _workspace_val.clear();
@@ -566,6 +681,44 @@ void SparseQR::preprocessProblem() {
     _preprocessed = true;
 }
 
+std::vector<unsigned char> SparseQR::findPrivateRowPairs(const std::vector<size_t>& degrees) {
+    std::vector<unsigned char> deferred(_m, 0);
+    _private_row_pairs.clear();
+    for (size_t column = 0; column < _n; ++column) {
+        size_t first = 0, second = 0, count = 0;
+        const size_t begin = _workspace_outer[column];
+        for (size_t index = begin; index < _workspace_outer[column + 1]; ++index) {
+            if (degrees[_workspace_inner[index]] != 1) continue;
+            if (count == 0) first = index;
+            else if (count == 1) second = index;
+            ++count;
+        }
+        if (count != 2) continue;
+        if (_workspace_inner[first] > _workspace_inner[second]) std::swap(first, second);
+        const size_t original = _perm[column];
+        const size_t originalBegin = _A.outerIndexData()[original];
+        _private_row_pairs.push_back({original, originalBegin + first - begin,
+            originalBegin + second - begin, _workspace_inner[first], _workspace_inner[second]});
+        deferred[_workspace_inner[second]] = 1;
+    }
+    return deferred;
+}
+
+void SparseQR::compressPrivateRows() {
+    const auto& values = _A.valueData();
+    const auto& offsets = _A.outerIndexData();
+    for (const auto& pair : _private_row_pairs) {
+        const double norm = makePlaneRotation(values[pair.firstValue], values[pair.secondValue]).norm;
+        if (!std::isfinite(norm)) {
+            clearFactorization();
+            throw std::overflow_error("Sparse QR private row norm is not representable.");
+        }
+        const size_t begin = _workspace_outer[_perm_inv[pair.column]];
+        _workspace_val[begin + pair.firstValue - offsets[pair.column]] = norm;
+        _workspace_val[begin + pair.secondValue - offsets[pair.column]] = 0;
+    }
+}
+
 void SparseQR::buildPermutedWorkspace() {
     _workspace_outer.assign(_n + 1, 0);
 
@@ -596,6 +749,16 @@ void SparseQR::buildPermutedWorkspace() {
             a_values.begin() + static_cast<std::ptrdiff_t>(src_end),
             _workspace_val.begin() + static_cast<std::ptrdiff_t>(dst_begin));
     }
+    if (_min_mn < minimumRowPlanningSize) return;
+    std::vector<size_t> degrees(_m, 0);
+    for (size_t row : _workspace_inner) ++degrees[row];
+    const auto deferred = findPrivateRowPairs(degrees);
+    const auto positions = matchRowsToColumns(_workspace_outer, _workspace_inner, degrees, _perm, _min_mn, _row_swaps, deferred);
+    for (auto& pair : _private_row_pairs) {
+        pair.firstRow = positions[pair.firstRow];
+        pair.secondRow = positions[pair.secondRow];
+    }
+    for (size_t& row : _workspace_inner) row = positions[row];
 }
 
 void SparseQR::buildColumnEliminationTree() {
@@ -781,10 +944,13 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
     if (!_analyzed) {
         throw std::runtime_error("Call analyze() before factorize().");
     }
+    if (!_private_row_pairs.empty()) updatePermutedWorkspaceValues();
     if (std::ranges::any_of(_workspace_val, [](double value) { return !std::isfinite(value); })) {
         clearFactorization();
         throw std::invalid_argument("Sparse QR requires finite matrix entries.");
     }
+
+    compressPrivateRows();
 
     _ref_ptr.assign(_min_mn + 1, 0);
     _ref_idx.clear();
@@ -874,8 +1040,6 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
             }
         }
 
-        // Once a column is deferred, symbolic column indices no longer identify
-        // reflector indices. Apply the accepted reflectors in numerical order.
         if (rankRevealing && pivot != col) {
             _factor_reach.clear();
             for (size_t previous = pivot; previous > 0; --previous)
@@ -1245,6 +1409,12 @@ Matrix<> SparseQR::applyQ(const Matrix<>& B) const {
                 [&](size_t row, double value) { result(row, j) = value; });
         }
     }
+    applyPrivateRows(std::span(_private_row_pairs), _A.valueData(), result.cols_size(), true,
+        [&](size_t row, size_t column) -> double& { return result(row, column); });
+    permuteRows(_row_swaps, true, [&](size_t first, size_t second) {
+        for (size_t column = 0; column < result.cols_size(); ++column)
+            std::swap(result(first, column), result(second, column));
+    });
     return result;
 }
 
@@ -1254,6 +1424,12 @@ Matrix<> SparseQR::applyQt(const Matrix<>& B) const {
         throw std::invalid_argument("applyQt: matrix rows must match A rows.");
     }
     Matrix<> result(B);
+    permuteRows(_row_swaps, false, [&](size_t first, size_t second) {
+        for (size_t column = 0; column < result.cols_size(); ++column)
+            std::swap(result(first, column), result(second, column));
+    });
+    applyPrivateRows(std::span(_private_row_pairs), _A.valueData(), result.cols_size(), false,
+        [&](size_t row, size_t column) -> double& { return result(row, column); });
     for (size_t k = 0; k < _ref_beta.size(); ++k) {
         const double beta = _ref_beta[k];
         if (beta == 0.0) {
@@ -1274,6 +1450,12 @@ Matrix<> SparseQR::applyQt(const Matrix<>& B) const {
 }
 
 void SparseQR::applyQtDense(double* data, size_t nrhs, size_t ld) const {
+    permuteRows(_row_swaps, false, [&](size_t first, size_t second) {
+        for (size_t rhs = 0; rhs < nrhs; ++rhs)
+            std::swap(data[first * ld + rhs], data[second * ld + rhs]);
+    });
+    applyPrivateRows(std::span(_private_row_pairs), _A.valueData(), nrhs, false,
+        [&](size_t row, size_t column) -> double& { return data[row * ld + column]; });
     for (size_t k = 0; k < _ref_beta.size(); ++k) {
         const double beta = _ref_beta[k];
         if (beta == 0.0) continue;

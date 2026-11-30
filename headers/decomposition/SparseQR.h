@@ -4,6 +4,7 @@
 #include "Matrix.h"
 #include "SparseMatrix.h"
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 class SparseQR {
@@ -30,6 +31,11 @@ private:
 
     std::vector<size_t> _perm;
     std::vector<size_t> _perm_inv;
+    std::vector<std::pair<size_t, size_t>> _row_swaps;
+    struct PrivateRowPair {
+        size_t column, firstValue, secondValue, firstRow, secondRow;
+    };
+    std::vector<PrivateRowPair> _private_row_pairs;
 
     std::vector<size_t> _workspace_outer;
     std::vector<size_t> _workspace_inner;
@@ -68,6 +74,8 @@ private:
     void preprocessProblem();
     void analyzeStructure();
     void buildPermutedWorkspace();
+    std::vector<unsigned char> findPrivateRowPairs(const std::vector<size_t>& degrees);
+    void compressPrivateRows();
     void buildColumnEliminationTree();
     void factorizeNumeric(bool rankRevealing = false, FactorStorageBudget* budget = nullptr);
     void reorderFactorColumns(const std::vector<size_t>& columns);
