@@ -3,12 +3,319 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <numeric>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace {
+
+constexpr size_t minimumContiguousReflectorSize = 16;
+constexpr size_t minimumRowPlanningSize = 16;
+
+struct ScaledNorm {
+    double scale = 0;
+    double normalized = 0;
+};
+
+ScaledNorm measureNorm(std::span<const double> values) {
+    ScaledNorm result;
+    for (double value : values) {
+        if (!std::isfinite(value)) return {std::abs(value), 1};
+        result.scale = std::max(result.scale, std::abs(value));
+    }
+    if (result.scale == 0) return result;
+    double squares = 0;
+    for (double value : values) {
+        const double normalized = value / result.scale;
+        squares += normalized * normalized;
+    }
+    result.normalized = std::sqrt(squares);
+    return result;
+}
+
+template<class Read, class Write>
+void applyScaledReflector(std::span<const size_t> rows, std::span<const double> values,
+    double beta, Read read, Write write) {
+    double inputScale = 0;
+    for (size_t row : rows) inputScale = std::max(inputScale, std::abs(read(row)));
+    if (inputScale == 0) return;
+    double scale = 0;
+    for (size_t index = 0; index < rows.size(); ++index)
+        scale += values[index] * (read(rows[index]) / inputScale);
+    scale *= beta;
+    for (size_t index = 0; index < rows.size(); ++index)
+        write(rows[index], inputScale * (read(rows[index]) / inputScale - scale * values[index]));
+}
+
+template<class Read, class Write>
+void applyReflectorToColumn(std::span<const size_t> rows, std::span<const double> values,
+    double beta, Read read, Write write) {
+    double dot = 0;
+    for (size_t index = 0; index < rows.size(); ++index) dot += values[index] * read(rows[index]);
+    if (dot == 0) return;
+    const double scale = beta * dot;
+    if (!std::isfinite(scale)) {
+        applyScaledReflector(rows, values, beta, read, write);
+        return;
+    }
+    for (size_t index = 0; index < rows.size(); ++index)
+        write(rows[index], read(rows[index]) - scale * values[index]);
+}
+
+bool useDenseAccumulator(std::span<const size_t> reach, std::span<const size_t> reflectorOffsets,
+    size_t rows, size_t reflectorLimit) {
+    if (reach.size() < 8 || rows > std::numeric_limits<size_t>::max() / 4) return false;
+    size_t remaining = 4 * rows;
+    if (reflectorOffsets[reflectorLimit] < remaining) return false;
+    for (size_t previous : reach) {
+        const size_t length = reflectorOffsets[previous + 1] - reflectorOffsets[previous];
+        if (length >= remaining) return true;
+        remaining -= length;
+    }
+    return false;
+}
+
+class FactorColumn {
+    std::span<double> accumulator;
+    std::vector<size_t>& touched;
+    std::span<size_t> marks;
+    size_t stamp;
+    bool dense;
+
+    void touch(size_t row) {
+        if (marks[row] == stamp) return;
+        marks[row] = stamp;
+        touched.push_back(row);
+        accumulator[row] = 0;
+    }
+
+    template<bool Dense>
+    void applyReflector(std::span<const size_t> rows, std::span<const double> values,
+        double beta, double dropTolerance) {
+        if (beta == 0) return;
+        const bool contiguous = Dense && rows.size() >= minimumContiguousReflectorSize
+            && rows.back() - rows.front() + 1 == rows.size();
+        double dot = 0;
+        if (contiguous) {
+            const auto input = accumulator.subspan(rows.front(), rows.size());
+            for (size_t index = 0; index < rows.size(); ++index) dot += values[index] * input[index];
+        } else {
+            for (size_t index = 0; index < rows.size(); ++index) dot += values[index] * accumulator[rows[index]];
+        }
+        if (std::abs(dot) <= dropTolerance) return;
+        const double scale = beta * dot;
+        if (!std::isfinite(scale)) {
+            if constexpr (!Dense) for (size_t row : rows) touch(row);
+            applyScaledReflector(rows, values, beta,
+                [&](size_t row) { return accumulator[row]; },
+                [&](size_t row, double value) { accumulator[row] = value; });
+        } else if (contiguous) {
+            const auto output = accumulator.subspan(rows.front(), rows.size());
+            for (size_t index = 0; index < rows.size(); ++index) output[index] -= scale * values[index];
+        } else if constexpr (Dense) {
+            for (size_t index = 0; index < rows.size(); ++index) accumulator[rows[index]] -= scale * values[index];
+        } else {
+            for (size_t index = 0; index < rows.size(); ++index) {
+                const size_t row = rows[index];
+                touch(row);
+                accumulator[row] -= scale * values[index];
+            }
+        }
+    }
+
+public:
+    FactorColumn(std::span<double> accumulator, std::vector<size_t>& touched,
+        std::span<size_t> marks, size_t stamp, bool dense)
+        : accumulator(accumulator), touched(touched), marks(marks), stamp(stamp), dense(dense) {
+        if (!dense) return;
+        touched.resize(accumulator.size());
+        std::iota(touched.begin(), touched.end(), size_t{0});
+        std::ranges::fill(marks, stamp);
+    }
+
+    void applyReflectors(std::span<const size_t> reach, std::span<const size_t> offsets,
+        std::span<const size_t> rows, std::span<const double> values,
+        std::span<const double> betas, double dropTolerance) {
+        const auto apply = [&]<bool Dense>() {
+            for (size_t index = reach.size(); index > 0; --index) {
+                const size_t previous = reach[index - 1];
+                const size_t begin = offsets[previous];
+                const size_t length = offsets[previous + 1] - begin;
+                applyReflector<Dense>(rows.subspan(begin, length), values.subspan(begin, length),
+                    betas[previous], dropTolerance);
+            }
+        };
+        if (dense) apply.operator()<true>();
+        else apply.operator()<false>();
+    }
+};
+
+void sortReflectorRows(std::vector<size_t>& rows, std::vector<double>& values,
+    std::span<const double> accumulator) {
+    if (rows.size() < minimumContiguousReflectorSize || std::ranges::is_sorted(rows)) return;
+    std::ranges::sort(rows);
+    for (size_t index = 0; index < rows.size(); ++index) values[index] = accumulator[rows[index]];
+}
+
+struct SingletonOrdering {
+    std::vector<size_t> columns;
+    std::vector<size_t> rows;
+};
+
+SingletonOrdering peelSingletonColumns(const SparseMatrix<>& matrix,
+    std::span<const size_t> columnCounts) {
+    const size_t rows = matrix.rows_size(), columns = matrix.cols_size();
+    if (columns < minimumRowPlanningSize || columns > rows
+        || std::ranges::find(columnCounts, size_t{1}) == columnCounts.end()) return {};
+    const auto& offsets = matrix.outerIndexData();
+    const auto& indices = matrix.innerIndexData();
+    std::vector<size_t> degrees(columnCounts.begin(), columnCounts.end()), remainingRows(columns, 0);
+    std::vector<size_t> rowOffsets(rows + 1, 0), rowColumns(indices.size()), queue;
+    for (size_t row : indices) ++rowOffsets[row + 1];
+    std::partial_sum(rowOffsets.begin(), rowOffsets.end(), rowOffsets.begin());
+    auto next = rowOffsets;
+    for (size_t column = 0; column < columns; ++column) {
+        if (degrees[column] == 1) queue.push_back(column);
+        for (size_t index = offsets[column]; index < offsets[column + 1]; ++index) {
+            const size_t row = indices[index];
+            rowColumns[next[row]++] = column;
+            remainingRows[column] ^= row;
+        }
+    }
+    SingletonOrdering result;
+    result.columns.reserve(columns);
+    result.rows.reserve(rows);
+    std::vector<bool> removed(rows, false);
+    for (size_t position = 0; position < queue.size(); ++position) {
+        const size_t column = queue[position];
+        if (degrees[column] != 1) continue;
+        const size_t row = remainingRows[column];
+        result.columns.push_back(column);
+        result.rows.push_back(row);
+        removed[row] = true;
+        for (size_t index = rowOffsets[row]; index < rowOffsets[row + 1]; ++index) {
+            const size_t neighbor = rowColumns[index];
+            if (degrees[neighbor] == 0) continue;
+            remainingRows[neighbor] ^= row;
+            if (--degrees[neighbor] == 1) queue.push_back(neighbor);
+        }
+    }
+    if (result.columns.size() != columns) return {};
+    for (size_t row = 0; row < rows; ++row)
+        if (!removed[row]) result.rows.push_back(row);
+    return result;
+}
+
+std::vector<size_t> makeRowSwaps(std::span<const size_t> ordered,
+    std::vector<std::pair<size_t, size_t>>& swaps) {
+    const size_t rows = ordered.size();
+    std::vector<size_t> current(rows), positions(rows);
+    std::iota(current.begin(), current.end(), size_t{0});
+    std::iota(positions.begin(), positions.end(), size_t{0});
+    swaps.clear();
+    for (size_t row = 0; row < rows; ++row) {
+        const size_t next = positions[ordered[row]];
+        if (next == row) continue;
+        swaps.emplace_back(row, next);
+        std::swap(current[row], current[next]);
+        positions[current[row]] = row;
+        positions[current[next]] = next;
+    }
+    return positions;
+}
+
+bool hasCompleteDiagonal(std::span<const size_t> offsets, std::span<const size_t> indices,
+    std::span<const size_t> columnOrder, size_t rows) {
+    if (rows != columnOrder.size()) return false;
+    for (size_t column = 0; column < columnOrder.size(); ++column) {
+        const auto rowsInColumn = indices.subspan(offsets[column], offsets[column + 1] - offsets[column]);
+        if (std::ranges::find(rowsInColumn, columnOrder[column]) == rowsInColumn.end()) return false;
+    }
+    return true;
+}
+
+std::vector<size_t> matchRowsToColumns(std::span<const size_t> offsets,
+    std::span<const size_t> indices, std::span<const size_t> degrees, std::span<const size_t> columnOrder, size_t pivots,
+    std::vector<std::pair<size_t, size_t>>& swaps, std::span<const unsigned char> deferred) {
+    const size_t rows = degrees.size();
+    const bool diagonal = hasCompleteDiagonal(offsets, indices, columnOrder, rows);
+    std::vector<size_t> ordered(rows, rows);
+    std::vector<bool> used(rows, false);
+    for (size_t column = 0; column < pivots; ++column) {
+        size_t selected = diagonal ? columnOrder[column] : rows;
+        for (size_t index = offsets[column]; !diagonal && index < offsets[column + 1]; ++index) {
+            const size_t row = indices[index];
+            if (!used[row] && (selected == rows || degrees[row] < degrees[selected]
+                || (degrees[row] == degrees[selected] && row < selected))) selected = row;
+        }
+        if (selected == rows) continue;
+        ordered[column] = selected;
+        used[selected] = true;
+    }
+    size_t unused = 0;
+    unsigned char pass = 0;
+    for (size_t& row : ordered) {
+        if (row != rows) continue;
+        while (unused < rows && (used[unused] || deferred[unused] != pass)) ++unused;
+        if (unused == rows) {
+            pass = 1;
+            unused = 0;
+            while (used[unused] || deferred[unused] != pass) ++unused;
+        }
+        row = unused;
+        used[unused] = true;
+    }
+    return makeRowSwaps(ordered, swaps);
+}
+
+template<class Swap>
+void permuteRows(std::span<const std::pair<size_t, size_t>> swaps, bool reverse, Swap swap) {
+    if (reverse) {
+        for (size_t index = swaps.size(); index > 0; --index) {
+            const auto [first, second] = swaps[index - 1];
+            swap(first, second);
+        }
+    } else {
+        for (const auto& [first, second] : swaps) swap(first, second);
+    }
+}
+
+struct PlaneRotation {
+    double cosine = 1;
+    double sine = 0;
+    double norm = 0;
+};
+
+PlaneRotation makePlaneRotation(double first, double second) {
+    const double scale = std::max(std::abs(first), std::abs(second));
+    if (scale == 0) return {};
+    first /= scale;
+    second /= scale;
+    const double norm = std::hypot(first, second);
+    return {first / norm, second / norm, scale * norm};
+}
+
+template<class Pair, class Access>
+void applyPrivateRows(std::span<const Pair> pairs, std::span<const double> values,
+    size_t columns, bool inverse, Access access) {
+    for (const auto& pair : pairs) {
+        const auto rotation = makePlaneRotation(values[pair.firstValue], values[pair.secondValue]);
+        if (rotation.norm == 0) continue;
+        const double cosine = rotation.cosine;
+        const double sine = inverse ? -rotation.sine : rotation.sine;
+        for (size_t column = 0; column < columns; ++column) {
+            const double first = access(pair.firstRow, column);
+            const double second = access(pair.secondRow, column);
+            access(pair.firstRow, column) = cosine * first + sine * second;
+            access(pair.secondRow, column) = cosine * second - sine * first;
+        }
+    }
+}
 
 size_t findRoot(size_t index, std::vector<size_t>& parent) {
     size_t p = parent[index];
@@ -41,6 +348,56 @@ void appendReachPath(
         reach.begin() + static_cast<std::ptrdiff_t>(begin),
         reach.end());
 }
+
+class NumericReach {
+    size_t limit;
+    std::vector<size_t> firstRows;
+    std::vector<size_t> parents;
+    std::vector<size_t> representatives;
+
+    void join(size_t row, size_t column) {
+        const size_t first = firstRows[row];
+        if (first == limit) {
+            firstRows[row] = column;
+            return;
+        }
+        const size_t root = findRoot(first, representatives);
+        if (root == column) return;
+        parents[root] = column;
+        representatives[root] = column;
+    }
+
+public:
+    NumericReach(std::span<const size_t> originalFirstRows, std::span<const size_t> originalParents,
+        size_t rank, size_t limit)
+        : limit(limit), firstRows(originalFirstRows.size(), limit), parents(limit, limit), representatives(limit) {
+        std::iota(representatives.begin(), representatives.end(), size_t{0});
+        for (size_t row = 0; row < firstRows.size(); ++row)
+            if (originalFirstRows[row] < rank) firstRows[row] = originalFirstRows[row];
+        for (size_t column = 0; column < rank; ++column) {
+            if (originalParents[column] < rank) {
+                parents[column] = originalParents[column];
+                representatives[column] = originalParents[column];
+            }
+        }
+    }
+
+    void collect(std::span<const size_t> rows, size_t pivot, std::vector<size_t>& marks,
+        size_t stamp, std::vector<size_t>& reach) const {
+        reach.clear();
+        const auto visit = [&](size_t row) {
+            appendReachPath(firstRows[row], pivot, limit, parents, marks, stamp, reach);
+        };
+        for (size_t row : rows) visit(row);
+        if (!std::ranges::is_sorted(reach, std::greater{}))
+            std::ranges::sort(reach, std::greater{});
+    }
+
+    void append(std::span<const size_t> rows, size_t pivot) {
+        for (size_t row : rows) join(row, pivot);
+        join(pivot, pivot);
+    }
+};
 
 std::vector<size_t> buildFallbackOrdering(
     const std::vector<size_t>& zero_cols,
@@ -123,7 +480,8 @@ SparseQR::SparseQR(const SparseQR& other)
       _numerical_rank(other._numerical_rank), _leading_numerical_rank(other._leading_numerical_rank),
       _ref_ptr(other._ref_ptr), _ref_idx(other._ref_idx), _ref_val(other._ref_val),
       _ref_beta(other._ref_beta), _col_counts(other._col_counts), _zero_cols(other._zero_cols),
-      _active_cols(other._active_cols), _perm(other._perm), _perm_inv(other._perm_inv),
+      _active_cols(other._active_cols), _perm(other._perm), _perm_inv(other._perm_inv), _row_swaps(other._row_swaps),
+      _private_row_pairs(other._private_row_pairs),
       _workspace_outer(other._workspace_outer), _workspace_inner(other._workspace_inner),
       _workspace_val(other._workspace_val), _etree(other._etree), _first_row_elt(other._first_row_elt),
       _r_csc_outer(other._r_csc_outer), _r_csc_inner(other._r_csc_inner),
@@ -141,7 +499,7 @@ SparseQR::SparseQR(const SparseQR& other)
       _factor_reflector_values(other._factor_reflector_values),
       _enable_numeric_pivoting(other._enable_numeric_pivoting),
       _use_default_threshold(other._use_default_threshold), _preprocessed(other._preprocessed),
-      _analyzed(other._analyzed) {}
+      _analyzed(other._analyzed), _triangular_pattern(other._triangular_pattern) {}
 
 SparseQR::SparseQR(SparseQR&& other) noexcept
     : _A(std::move(other._A)), _R_sparse(std::move(other._R_sparse)), _m(other._m), _n(other._n),
@@ -151,7 +509,8 @@ SparseQR::SparseQR(SparseQR&& other) noexcept
       _ref_idx(std::move(other._ref_idx)), _ref_val(std::move(other._ref_val)),
       _ref_beta(std::move(other._ref_beta)), _col_counts(std::move(other._col_counts)),
       _zero_cols(std::move(other._zero_cols)), _active_cols(std::move(other._active_cols)),
-      _perm(std::move(other._perm)), _perm_inv(std::move(other._perm_inv)),
+      _perm(std::move(other._perm)), _perm_inv(std::move(other._perm_inv)), _row_swaps(std::move(other._row_swaps)),
+      _private_row_pairs(std::move(other._private_row_pairs)),
       _workspace_outer(std::move(other._workspace_outer)), _workspace_inner(std::move(other._workspace_inner)),
       _workspace_val(std::move(other._workspace_val)), _etree(std::move(other._etree)),
       _first_row_elt(std::move(other._first_row_elt)),
@@ -171,7 +530,7 @@ SparseQR::SparseQR(SparseQR&& other) noexcept
       _factor_reflector_values(std::move(other._factor_reflector_values)),
       _enable_numeric_pivoting(other._enable_numeric_pivoting),
       _use_default_threshold(other._use_default_threshold), _preprocessed(other._preprocessed),
-      _analyzed(other._analyzed) {}
+      _analyzed(other._analyzed), _triangular_pattern(other._triangular_pattern) {}
 
 SparseQR& SparseQR::operator=(const SparseQR& other) {
     SparseQR temp(other);
@@ -193,6 +552,8 @@ SparseQR& SparseQR::operator=(const SparseQR& other) {
     std::swap(_active_cols, temp._active_cols);
     std::swap(_perm, temp._perm);
     std::swap(_perm_inv, temp._perm_inv);
+    std::swap(_row_swaps, temp._row_swaps);
+    std::swap(_private_row_pairs, temp._private_row_pairs);
     std::swap(_workspace_outer, temp._workspace_outer);
     std::swap(_workspace_inner, temp._workspace_inner);
     std::swap(_workspace_val, temp._workspace_val);
@@ -220,6 +581,7 @@ SparseQR& SparseQR::operator=(const SparseQR& other) {
     std::swap(_use_default_threshold, temp._use_default_threshold);
     std::swap(_preprocessed, temp._preprocessed);
     std::swap(_analyzed, temp._analyzed);
+    std::swap(_triangular_pattern, temp._triangular_pattern);
     return *this;
 }
 
@@ -243,6 +605,8 @@ SparseQR& SparseQR::operator=(SparseQR&& other) noexcept {
     std::swap(_active_cols, temp._active_cols);
     std::swap(_perm, temp._perm);
     std::swap(_perm_inv, temp._perm_inv);
+    std::swap(_row_swaps, temp._row_swaps);
+    std::swap(_private_row_pairs, temp._private_row_pairs);
     std::swap(_workspace_outer, temp._workspace_outer);
     std::swap(_workspace_inner, temp._workspace_inner);
     std::swap(_workspace_val, temp._workspace_val);
@@ -270,6 +634,7 @@ SparseQR& SparseQR::operator=(SparseQR&& other) noexcept {
     std::swap(_use_default_threshold, temp._use_default_threshold);
     std::swap(_preprocessed, temp._preprocessed);
     std::swap(_analyzed, temp._analyzed);
+    std::swap(_triangular_pattern, temp._triangular_pattern);
     return *this;
 }
 
@@ -283,22 +648,17 @@ bool operator!=(const SparseQR& A, const SparseQR& B) {
 
 double SparseQR::computeDefaultThreshold() const {
     const double eps = std::numeric_limits<double>::epsilon();
-    std::vector<double> col_norm_sq(_n, 0.0);
+    const double relative = 20.0 * static_cast<double>(_m + _n) * eps;
+    double threshold = 0.0;
+    bool nonzero = false;
+    const auto& outer = _A.outerIndexData();
+    const auto& values = _A.valueData();
     for (size_t col = 0; col < _n; ++col) {
-        for (SparseMatrix<>::InnerIterator it(_A, col); it; ++it) {
-            col_norm_sq[col] += it.value() * it.value();
-        }
+        const auto norm = measureNorm(std::span<const double>(values).subspan(outer[col], outer[col + 1] - outer[col]));
+        nonzero |= norm.scale != 0;
+        threshold = std::max(threshold, (relative * norm.normalized) * norm.scale);
     }
-
-    double max_col_norm = 0.0;
-    for (double sq_norm : col_norm_sq) {
-        max_col_norm = std::max(max_col_norm, std::sqrt(sq_norm));
-    }
-    if (max_col_norm == 0.0) {
-        max_col_norm = 1.0;
-    }
-
-    return 20.0 * static_cast<double>(_m + _n) * max_col_norm * eps;
+    return nonzero ? threshold : relative;
 }
 
 double SparseQR::resolvePivotThreshold() const {
@@ -332,6 +692,9 @@ void SparseQR::resetAnalysis() {
     _active_cols.clear();
     _perm.clear();
     _perm_inv.clear();
+    _row_swaps.clear();
+    _private_row_pairs.clear();
+    _triangular_pattern = false;
     _workspace_outer.clear();
     _workspace_inner.clear();
     _workspace_val.clear();
@@ -422,7 +785,45 @@ void SparseQR::preprocessProblem() {
     _preprocessed = true;
 }
 
-void SparseQR::buildPermutedWorkspace() {
+std::vector<unsigned char> SparseQR::findPrivateRowPairs(const std::vector<size_t>& degrees) {
+    std::vector<unsigned char> deferred(_m, 0);
+    _private_row_pairs.clear();
+    for (size_t column = 0; column < _n; ++column) {
+        size_t first = 0, second = 0, count = 0;
+        const size_t begin = _workspace_outer[column];
+        for (size_t index = begin; index < _workspace_outer[column + 1]; ++index) {
+            if (degrees[_workspace_inner[index]] != 1) continue;
+            if (count == 0) first = index;
+            else if (count == 1) second = index;
+            ++count;
+        }
+        if (count != 2) continue;
+        if (_workspace_inner[first] > _workspace_inner[second]) std::swap(first, second);
+        const size_t original = _perm[column];
+        const size_t originalBegin = _A.outerIndexData()[original];
+        _private_row_pairs.push_back({original, originalBegin + first - begin,
+            originalBegin + second - begin, _workspace_inner[first], _workspace_inner[second]});
+        deferred[_workspace_inner[second]] = 1;
+    }
+    return deferred;
+}
+
+void SparseQR::compressPrivateRows() {
+    const auto& values = _A.valueData();
+    const auto& offsets = _A.outerIndexData();
+    for (const auto& pair : _private_row_pairs) {
+        const double norm = makePlaneRotation(values[pair.firstValue], values[pair.secondValue]).norm;
+        if (!std::isfinite(norm)) {
+            clearFactorization();
+            throw std::overflow_error("Sparse QR private row norm is not representable.");
+        }
+        const size_t begin = _workspace_outer[_perm_inv[pair.column]];
+        _workspace_val[begin + pair.firstValue - offsets[pair.column]] = norm;
+        _workspace_val[begin + pair.secondValue - offsets[pair.column]] = 0;
+    }
+}
+
+void SparseQR::buildPermutedWorkspace(const std::vector<size_t>& rowOrder) {
     _workspace_outer.assign(_n + 1, 0);
 
     const auto& a_outer = _A.outerIndexData();
@@ -452,6 +853,21 @@ void SparseQR::buildPermutedWorkspace() {
             a_values.begin() + static_cast<std::ptrdiff_t>(src_end),
             _workspace_val.begin() + static_cast<std::ptrdiff_t>(dst_begin));
     }
+    if (!rowOrder.empty()) {
+        const auto positions = makeRowSwaps(rowOrder, _row_swaps);
+        for (size_t& row : _workspace_inner) row = positions[row];
+        return;
+    }
+    if (_min_mn < minimumRowPlanningSize) return;
+    std::vector<size_t> degrees(_m, 0);
+    for (size_t row : _workspace_inner) ++degrees[row];
+    const auto deferred = findPrivateRowPairs(degrees);
+    const auto positions = matchRowsToColumns(_workspace_outer, _workspace_inner, degrees, _perm, _min_mn, _row_swaps, deferred);
+    for (auto& pair : _private_row_pairs) {
+        pair.firstRow = positions[pair.firstRow];
+        pair.secondRow = positions[pair.secondRow];
+    }
+    for (size_t& row : _workspace_inner) row = positions[row];
 }
 
 void SparseQR::buildColumnEliminationTree() {
@@ -512,29 +928,35 @@ void SparseQR::analyzeStructure() {
         return;
     }
 
-    _perm = buildFallbackOrdering(_zero_cols, _active_cols, _col_counts);
+    auto singleton = peelSingletonColumns(_A, _col_counts);
+    _triangular_pattern = !singleton.rows.empty();
+    if (_triangular_pattern) {
+        _perm = std::move(singleton.columns);
+    } else {
+        _perm = buildFallbackOrdering(_zero_cols, _active_cols, _col_counts);
 
-    sparse_qr::CscPatternView<size_t> csc_view{
-        _m,
-        _n,
-        std::span<const size_t>(_A.outerIndexData()),
-        std::span<const size_t>(_A.innerIndexData())
-    };
-    sparse_qr::ColamdWorkspace<std::ptrdiff_t> colamd_workspace;
-    if (sparse_qr::computeColamdOrdering(csc_view, colamd_workspace)) {
-        const auto ordering = colamd_workspace.ordering();
-        if (ordering.size() == _n) {
-            bool valid = true;
-            for (size_t j = 0; j < ordering.size(); ++j) {
-                if (ordering[j] < 0 || static_cast<size_t>(ordering[j]) >= _n) {
-                    valid = false;
-                    break;
+        sparse_qr::CscPatternView<size_t> csc_view{
+            _m,
+            _n,
+            std::span<const size_t>(_A.outerIndexData()),
+            std::span<const size_t>(_A.innerIndexData())
+        };
+        sparse_qr::ColamdWorkspace<std::ptrdiff_t> colamd_workspace;
+        if (sparse_qr::computeColamdOrdering(csc_view, colamd_workspace)) {
+            const auto ordering = colamd_workspace.ordering();
+            if (ordering.size() == _n) {
+                bool valid = true;
+                for (size_t j = 0; j < ordering.size(); ++j) {
+                    if (ordering[j] < 0 || static_cast<size_t>(ordering[j]) >= _n) {
+                        valid = false;
+                        break;
+                    }
                 }
-            }
-            if (valid) {
-                _perm.resize(_n);
-                for (size_t j = 0; j < _n; ++j) {
-                    _perm[j] = static_cast<size_t>(ordering[j]);
+                if (valid) {
+                    _perm.resize(_n);
+                    for (size_t j = 0; j < _n; ++j) {
+                        _perm[j] = static_cast<size_t>(ordering[j]);
+                    }
                 }
             }
         }
@@ -545,8 +967,8 @@ void SparseQR::analyzeStructure() {
         _perm_inv[_perm[j]] = j;
     }
 
-    buildPermutedWorkspace();
-    buildColumnEliminationTree();
+    buildPermutedWorkspace(singleton.rows);
+    if (!_triangular_pattern) buildColumnEliminationTree();
     _analyzed = true;
 }
 
@@ -633,16 +1055,72 @@ void SparseQR::reorderFactorColumns(const std::vector<size_t>& columns) {
     _r_csc_val = std::move(values);
 }
 
+bool SparseQR::tryFactorizeTriangular(bool rankRevealing, FactorStorageBudget* budget) {
+    if (!_triangular_pattern) return false;
+    for (size_t column = 0; column < _n; ++column) {
+        double diagonal = 0;
+        for (size_t index = _workspace_outer[column]; index < _workspace_outer[column + 1]; ++index) {
+            const size_t row = _workspace_inner[index];
+            if (row > column) return false;
+            if (row == column) diagonal = _workspace_val[index];
+        }
+        if (diagonal == 0 || (rankRevealing && std::abs(diagonal) < _factorization_threshold)) return false;
+    }
+    if (!budget) {
+        _r_csc_inner.reserve(_workspace_val.size());
+        _r_csc_val.reserve(_workspace_val.size());
+    }
+    std::vector<size_t> entries;
+    const double dropTolerance = _factorization_threshold * std::numeric_limits<double>::epsilon();
+    bool leading = true;
+    for (size_t column = 0; column < _n; ++column) {
+        const size_t begin = _workspace_outer[column], end = _workspace_outer[column + 1];
+        entries.resize(end - begin);
+        std::iota(entries.begin(), entries.end(), begin);
+        std::ranges::sort(entries, [&](size_t first, size_t second) {
+            return _workspace_inner[first] < _workspace_inner[second];
+        });
+        _r_csc_outer[column] = _r_csc_val.size();
+        for (size_t index : entries) {
+            const size_t row = _workspace_inner[index];
+            const double value = _workspace_val[index];
+            if (row == column) _r_diag[column] = value;
+            if (std::abs(value) <= dropTolerance) continue;
+            if (budget) budget->appendR();
+            _r_csc_inner.push_back(row);
+            _r_csc_val.push_back(value);
+        }
+        if (std::abs(_r_diag[column]) >= _factorization_threshold) {
+            ++_numerical_rank;
+            if (leading) ++_leading_numerical_rank;
+        } else leading = false;
+    }
+    _r_csc_outer[_n] = _r_csc_val.size();
+    _R_sparse = SparseMatrix<>();
+    return true;
+}
+
 void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget) {
     if (!_analyzed) {
         throw std::runtime_error("Call analyze() before factorize().");
     }
+    if (!_private_row_pairs.empty()) updatePermutedWorkspaceValues();
+    if (std::ranges::any_of(_workspace_val, [](double value) { return !std::isfinite(value); })) {
+        clearFactorization();
+        throw std::invalid_argument("Sparse QR requires finite matrix entries.");
+    }
+
+    compressPrivateRows();
 
     _ref_ptr.assign(_min_mn + 1, 0);
     _ref_idx.clear();
     _ref_val.clear();
     _ref_beta.assign(_min_mn, 0.0);
     _factorization_threshold = resolvePivotThreshold();
+    if (!std::isfinite(_factorization_threshold)) {
+        clearFactorization();
+        throw std::overflow_error("Sparse QR numerical scale is not representable.");
+    }
     _numerical_rank = 0;
     _leading_numerical_rank = 0;
     _col_map.clear();
@@ -660,6 +1138,9 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
     _r_csc_inner.clear();
     _r_csc_val.clear();
     _r_diag.assign(_min_mn, 0.0);
+
+    if (tryFactorizeTriangular(rankRevealing, budget)) return;
+    if (_etree.size() != _n) buildColumnEliminationTree();
 
     const size_t nnz_est = _workspace_val.size() * 2 + _min_mn;
     if (!budget) {
@@ -684,7 +1165,9 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
     _factor_reflector_rows.reserve(_m);
     _factor_reflector_values.reserve(_m);
 
+    const bool allowDenseAccumulator = _min_mn > 8 && _m >= minimumContiguousReflectorSize;
     bool leading_block_is_full_rank = true;
+    std::optional<NumericReach> numericReach;
     size_t stamp = 1;
 
     for (size_t col = 0; col < _n; ++col, ++stamp) {
@@ -705,22 +1188,9 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
 
         const size_t col_begin = _workspace_outer[col];
         const size_t col_end = _workspace_outer[col + 1];
-        bool found_diag = pivot >= _m;
-
-        size_t p = col_begin;
-        while (p < col_end || !found_diag) {
-            size_t row = pivot;
-            double value = 0.0;
-            if (p < col_end) {
-                row = _workspace_inner[p];
-                value = _workspace_val[p];
-                ++p;
-            } else {
-                found_diag = true;
-            }
-            if (row == pivot) {
-                found_diag = true;
-            }
+        for (size_t p = col_begin; p < col_end; ++p) {
+            const size_t row = _workspace_inner[p];
+            const double value = _workspace_val[p];
             if (_factor_touched_marks[row] != stamp) {
                 _factor_touched_marks[row] = stamp;
                 _factor_touched_rows.push_back(row);
@@ -729,65 +1199,44 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
             _factor_accumulator[row] = value;
 
             const size_t start = _first_row_elt[row];
-            if (start < _min_mn && start < col) {
+            if (!numericReach && start < _min_mn && start < col) {
                 appendReachPath(start, col, _min_mn, _etree, _factor_marks, stamp, _factor_reach);
             }
         }
 
-        // Once a column is deferred, symbolic column indices no longer identify
-        // reflector indices. Apply the accepted reflectors in numerical order.
-        if (rankRevealing && pivot != col) {
-            _factor_reach.clear();
-            for (size_t previous = pivot; previous > 0; --previous)
-                _factor_reach.push_back(previous - 1);
-        }
+        if (numericReach)
+            numericReach->collect(std::span(_workspace_inner).subspan(col_begin, col_end - col_begin),
+                pivot, _factor_marks, stamp, _factor_reach);
 
-        for (size_t ii = _factor_reach.size(); ii > 0; --ii) {
-            const size_t prev = _factor_reach[ii - 1];
-            const double beta = _ref_beta[prev];
-            if (beta == 0.0) {
-                continue;
-            }
-
-            const size_t ref_begin = _ref_ptr[prev];
-            const size_t ref_end = _ref_ptr[prev + 1];
-            double dot = 0.0;
-            const size_t* ridx = _ref_idx.data() + ref_begin;
-            const double* rval = _ref_val.data() + ref_begin;
-            const size_t rlen = ref_end - ref_begin;
-            for (size_t p = 0; p < rlen; ++p) {
-                dot += rval[p] * _factor_accumulator[ridx[p]];
-            }
-            if (std::abs(dot) <= drop_tolerance) {
-                continue;
-            }
-
-            const double scale = beta * dot;
-            for (size_t p = 0; p < rlen; ++p) {
-                const size_t row = ridx[p];
-                if (_factor_touched_marks[row] != stamp) {
-                    _factor_touched_marks[row] = stamp;
-                    _factor_touched_rows.push_back(row);
-                    _factor_accumulator[row] = 0.0;
-                }
-                _factor_accumulator[row] -= scale * rval[p];
-            }
-        }
+        const bool denseAccumulator = allowDenseAccumulator
+            && useDenseAccumulator(_factor_reach, _ref_ptr, _m, reach_stop);
+        FactorColumn columnAccumulator(_factor_accumulator, _factor_touched_rows,
+            _factor_touched_marks, stamp, denseAccumulator);
+        columnAccumulator.applyReflectors(_factor_reach, _ref_ptr, _ref_idx, _ref_val,
+            _ref_beta, drop_tolerance);
 
         const size_t r_limit = std::min(pivot, _min_mn);
-        for (size_t row = 0; row < r_limit; ++row) {
-            if (_factor_touched_marks[row] != stamp) continue;
+        const auto appendRValue = [&](size_t row) {
             const double value = _factor_accumulator[row];
             if (std::abs(value) > drop_tolerance) {
                 if (budget) budget->appendR();
                 _r_csc_inner.push_back(row);
                 _r_csc_val.push_back(value);
             }
+        };
+        if (_factor_touched_rows.size() < r_limit / 4) {
+            _factor_reach.clear();
+            for (size_t row : _factor_touched_rows)
+                if (row < r_limit) _factor_reach.push_back(row);
+            std::ranges::sort(_factor_reach);
+            for (size_t row : _factor_reach) appendRValue(row);
+        } else {
+            for (size_t row = 0; row < r_limit; ++row)
+                if (_factor_touched_marks[row] == stamp) appendRValue(row);
         }
 
         if (pivot < _min_mn) {
             double leading_value = _factor_accumulator[pivot];
-            double sqr_norm = 0.0;
             _factor_reflector_rows.clear();
             _factor_reflector_values.clear();
             _factor_reflector_rows.push_back(pivot);
@@ -802,14 +1251,23 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
                 }
                 _factor_reflector_rows.push_back(row);
                 _factor_reflector_values.push_back(value);
-                sqr_norm += value * value;
             }
-            const double norm = std::sqrt(leading_value * leading_value + sqr_norm);
+            if (allowDenseAccumulator)
+                sortReflectorRows(_factor_reflector_rows, _factor_reflector_values, _factor_accumulator);
+            const auto scaled = measureNorm(_factor_reflector_values);
+            const double norm = scaled.scale * scaled.normalized;
+            if (!std::isfinite(norm)) {
+                clearFactorization();
+                throw std::overflow_error("Sparse QR column norm is not representable.");
+            }
             if (norm > 0.0 && (!rankRevealing || norm >= _factorization_threshold)) {
                 const double alpha = (leading_value >= 0.0) ? -norm : norm;
-                _factor_reflector_values[0] = leading_value - alpha;
-                const double vtv = _factor_reflector_values[0] * _factor_reflector_values[0] + sqr_norm;
-                const double beta = (vtv == 0.0) ? 0.0 : 2.0 / vtv;
+                const double leading = leading_value / scaled.scale;
+                const double denominator = leading_value >= 0.0
+                    ? leading + scaled.normalized : leading - scaled.normalized;
+                for (double& value : _factor_reflector_values) value = (value / scaled.scale) / denominator;
+                _factor_reflector_values[0] = 1.0;
+                const double beta = 1.0 + std::abs(leading) / scaled.normalized;
                 if (budget) budget->appendReflector(_factor_reflector_rows.size());
                 _ref_idx.insert(_ref_idx.end(), _factor_reflector_rows.begin(), _factor_reflector_rows.end());
                 _ref_val.insert(_ref_val.end(), _factor_reflector_values.begin(), _factor_reflector_values.end());
@@ -837,7 +1295,13 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
             }
         }
 
-        if (rankRevealing) (accepted ? independent : dependent).push_back(col);
+        if (rankRevealing) {
+            (accepted ? independent : dependent).push_back(col);
+            if (numericReach && accepted)
+                numericReach->append(std::span(_workspace_inner).subspan(col_begin, col_end - col_begin), pivot);
+            else if (!numericReach && !accepted && col + 1 < _n)
+                numericReach.emplace(_first_row_elt, _etree, pivot, _min_mn);
+        }
         for (size_t row : _factor_touched_rows) {
             _factor_accumulator[row] = 0.0;
         }
@@ -1091,6 +1555,7 @@ const std::vector<size_t>& SparseQR::colsPermutation() const {
 }
 
 Matrix<> SparseQR::applyQ(const Matrix<>& B) const {
+    if (_r_diag.empty()) throw std::runtime_error("Call qr() before applyQ().");
     if (B.rows_size() != _A.rows_size()) {
         throw std::invalid_argument("applyQ: matrix rows must match A rows.");
     }
@@ -1107,27 +1572,32 @@ Matrix<> SparseQR::applyQ(const Matrix<>& B) const {
         const double* rval = _ref_val.data() + rstart;
         const size_t rlen = rend - rstart;
         for (size_t j = 0; j < result.cols_size(); ++j) {
-            double dot = 0.0;
-            for (size_t p = 0; p < rlen; ++p) {
-                dot += rval[p] * result(ridx[p], j);
-            }
-            if (dot == 0.0) {
-                continue;
-            }
-            const double scale = beta * dot;
-            for (size_t p = 0; p < rlen; ++p) {
-                result(ridx[p], j) -= scale * rval[p];
-            }
+            applyReflectorToColumn(std::span(ridx, rlen), std::span(rval, rlen), beta,
+                [&](size_t row) { return result(row, j); },
+                [&](size_t row, double value) { result(row, j) = value; });
         }
     }
+    applyPrivateRows(std::span(_private_row_pairs), _A.valueData(), result.cols_size(), true,
+        [&](size_t row, size_t column) -> double& { return result(row, column); });
+    permuteRows(_row_swaps, true, [&](size_t first, size_t second) {
+        for (size_t column = 0; column < result.cols_size(); ++column)
+            std::swap(result(first, column), result(second, column));
+    });
     return result;
 }
 
 Matrix<> SparseQR::applyQt(const Matrix<>& B) const {
+    if (_r_diag.empty()) throw std::runtime_error("Call qr() before applyQt().");
     if (B.rows_size() != _A.rows_size()) {
         throw std::invalid_argument("applyQt: matrix rows must match A rows.");
     }
     Matrix<> result(B);
+    permuteRows(_row_swaps, false, [&](size_t first, size_t second) {
+        for (size_t column = 0; column < result.cols_size(); ++column)
+            std::swap(result(first, column), result(second, column));
+    });
+    applyPrivateRows(std::span(_private_row_pairs), _A.valueData(), result.cols_size(), false,
+        [&](size_t row, size_t column) -> double& { return result(row, column); });
     for (size_t k = 0; k < _ref_beta.size(); ++k) {
         const double beta = _ref_beta[k];
         if (beta == 0.0) {
@@ -1139,23 +1609,21 @@ Matrix<> SparseQR::applyQt(const Matrix<>& B) const {
         const double* rval = _ref_val.data() + rstart;
         const size_t rlen = rend - rstart;
         for (size_t j = 0; j < result.cols_size(); ++j) {
-            double dot = 0.0;
-            for (size_t p = 0; p < rlen; ++p) {
-                dot += rval[p] * result(ridx[p], j);
-            }
-            if (dot == 0.0) {
-                continue;
-            }
-            const double scale = beta * dot;
-            for (size_t p = 0; p < rlen; ++p) {
-                result(ridx[p], j) -= scale * rval[p];
-            }
+            applyReflectorToColumn(std::span(ridx, rlen), std::span(rval, rlen), beta,
+                [&](size_t row) { return result(row, j); },
+                [&](size_t row, double value) { result(row, j) = value; });
         }
     }
     return result;
 }
 
 void SparseQR::applyQtDense(double* data, size_t nrhs, size_t ld) const {
+    permuteRows(_row_swaps, false, [&](size_t first, size_t second) {
+        for (size_t rhs = 0; rhs < nrhs; ++rhs)
+            std::swap(data[first * ld + rhs], data[second * ld + rhs]);
+    });
+    applyPrivateRows(std::span(_private_row_pairs), _A.valueData(), nrhs, false,
+        [&](size_t row, size_t column) -> double& { return data[row * ld + column]; });
     for (size_t k = 0; k < _ref_beta.size(); ++k) {
         const double beta = _ref_beta[k];
         if (beta == 0.0) continue;
@@ -1166,15 +1634,9 @@ void SparseQR::applyQtDense(double* data, size_t nrhs, size_t ld) const {
         const size_t rlen = rend - rstart;
 
         for (size_t j = 0; j < nrhs; ++j) {
-            double dot = 0.0;
-            for (size_t p = 0; p < rlen; ++p) {
-                dot += rval[p] * data[ridx[p] * ld + j];
-            }
-            if (dot == 0.0) continue;
-            const double scale = beta * dot;
-            for (size_t p = 0; p < rlen; ++p) {
-                data[ridx[p] * ld + j] -= scale * rval[p];
-            }
+            applyReflectorToColumn(std::span(ridx, rlen), std::span(rval, rlen), beta,
+                [&](size_t row) { return data[row * ld + j]; },
+                [&](size_t row, double value) { data[row * ld + j] = value; });
         }
     }
 }

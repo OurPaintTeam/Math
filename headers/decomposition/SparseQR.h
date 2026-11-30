@@ -4,6 +4,7 @@
 #include "Matrix.h"
 #include "SparseMatrix.h"
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 class SparseQR {
@@ -30,6 +31,11 @@ private:
 
     std::vector<size_t> _perm;
     std::vector<size_t> _perm_inv;
+    std::vector<std::pair<size_t, size_t>> _row_swaps;
+    struct PrivateRowPair {
+        size_t column, firstValue, secondValue, firstRow, secondRow;
+    };
+    std::vector<PrivateRowPair> _private_row_pairs;
 
     std::vector<size_t> _workspace_outer;
     std::vector<size_t> _workspace_inner;
@@ -62,14 +68,18 @@ private:
     bool _use_default_threshold = true;
     bool _preprocessed = false;
     bool _analyzed = false;
+    bool _triangular_pattern = false;
 
     double computeDefaultThreshold() const;
     double resolvePivotThreshold() const;
     void preprocessProblem();
     void analyzeStructure();
-    void buildPermutedWorkspace();
+    void buildPermutedWorkspace(const std::vector<size_t>& rowOrder = {});
+    std::vector<unsigned char> findPrivateRowPairs(const std::vector<size_t>& degrees);
+    void compressPrivateRows();
     void buildColumnEliminationTree();
     void factorizeNumeric(bool rankRevealing = false, FactorStorageBudget* budget = nullptr);
+    bool tryFactorizeTriangular(bool rankRevealing, FactorStorageBudget* budget);
     void reorderFactorColumns(const std::vector<size_t>& columns);
     void clearFactorization();
     void resetAnalysis();
@@ -80,8 +90,6 @@ private:
         const std::vector<std::vector<double>>& r_column_values) const;
     void buildSparseRFromCSC() const;
 
-    Matrix<> applyQ(const Matrix<>& B) const;
-    Matrix<> applyQt(const Matrix<>& B) const;
     Matrix<> solveUpperTriangular(const Matrix<>& rhs, size_t effective_rank) const;
     void applyQtDense(double* data, size_t nrhs, size_t ld) const;
     void backsolveCSC(const double* rhs, double* x, size_t rank,
@@ -119,6 +127,8 @@ public:
     void setPivotThreshold(double threshold);
     void setNumericPivotingEnabled(bool enabled);
     Matrix<> solve(const Matrix<>& b, double damping = 1e-8) const;
+    Matrix<> applyQ(const Matrix<>& B) const;
+    Matrix<> applyQt(const Matrix<>& B) const;
     Matrix<> pseudoInverse(double damping = 1e-8) const;
     size_t rank(double tol = -1.0) const;
     std::vector<double> columnDependency(size_t column) const;
