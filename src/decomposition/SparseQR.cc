@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace {
+
+constexpr size_t minimumContiguousReflectorSize = 16;
 
 struct ScaledNorm {
     double scale = 0;
@@ -59,6 +62,101 @@ void applyReflectorToColumn(std::span<const size_t> rows, std::span<const double
     }
     for (size_t index = 0; index < rows.size(); ++index)
         write(rows[index], read(rows[index]) - scale * values[index]);
+}
+
+bool useDenseAccumulator(std::span<const size_t> reach, std::span<const size_t> reflectorOffsets,
+    size_t rows, size_t reflectorLimit) {
+    if (reach.size() < 8 || rows > std::numeric_limits<size_t>::max() / 4) return false;
+    size_t remaining = 4 * rows;
+    if (reflectorOffsets[reflectorLimit] < remaining) return false;
+    for (size_t previous : reach) {
+        const size_t length = reflectorOffsets[previous + 1] - reflectorOffsets[previous];
+        if (length >= remaining) return true;
+        remaining -= length;
+    }
+    return false;
+}
+
+class FactorColumn {
+    std::span<double> accumulator;
+    std::vector<size_t>& touched;
+    std::span<size_t> marks;
+    size_t stamp;
+    bool dense;
+
+    void touch(size_t row) {
+        if (marks[row] == stamp) return;
+        marks[row] = stamp;
+        touched.push_back(row);
+        accumulator[row] = 0;
+    }
+
+    template<bool Dense>
+    void applyReflector(std::span<const size_t> rows, std::span<const double> values,
+        double beta, double dropTolerance) {
+        if (beta == 0) return;
+        const bool contiguous = Dense && rows.size() >= minimumContiguousReflectorSize
+            && rows.back() - rows.front() + 1 == rows.size();
+        double dot = 0;
+        if (contiguous) {
+            const auto input = accumulator.subspan(rows.front(), rows.size());
+            for (size_t index = 0; index < rows.size(); ++index) dot += values[index] * input[index];
+        } else {
+            for (size_t index = 0; index < rows.size(); ++index) dot += values[index] * accumulator[rows[index]];
+        }
+        if (std::abs(dot) <= dropTolerance) return;
+        const double scale = beta * dot;
+        if (!std::isfinite(scale)) {
+            if constexpr (!Dense) for (size_t row : rows) touch(row);
+            applyScaledReflector(rows, values, beta,
+                [&](size_t row) { return accumulator[row]; },
+                [&](size_t row, double value) { accumulator[row] = value; });
+        } else if (contiguous) {
+            const auto output = accumulator.subspan(rows.front(), rows.size());
+            for (size_t index = 0; index < rows.size(); ++index) output[index] -= scale * values[index];
+        } else if constexpr (Dense) {
+            for (size_t index = 0; index < rows.size(); ++index) accumulator[rows[index]] -= scale * values[index];
+        } else {
+            for (size_t index = 0; index < rows.size(); ++index) {
+                const size_t row = rows[index];
+                touch(row);
+                accumulator[row] -= scale * values[index];
+            }
+        }
+    }
+
+public:
+    FactorColumn(std::span<double> accumulator, std::vector<size_t>& touched,
+        std::span<size_t> marks, size_t stamp, bool dense)
+        : accumulator(accumulator), touched(touched), marks(marks), stamp(stamp), dense(dense) {
+        if (!dense) return;
+        touched.resize(accumulator.size());
+        std::iota(touched.begin(), touched.end(), size_t{0});
+        std::ranges::fill(marks, stamp);
+    }
+
+    void applyReflectors(std::span<const size_t> reach, std::span<const size_t> offsets,
+        std::span<const size_t> rows, std::span<const double> values,
+        std::span<const double> betas, double dropTolerance) {
+        const auto apply = [&]<bool Dense>() {
+            for (size_t index = reach.size(); index > 0; --index) {
+                const size_t previous = reach[index - 1];
+                const size_t begin = offsets[previous];
+                const size_t length = offsets[previous + 1] - begin;
+                applyReflector<Dense>(rows.subspan(begin, length), values.subspan(begin, length),
+                    betas[previous], dropTolerance);
+            }
+        };
+        if (dense) apply.operator()<true>();
+        else apply.operator()<false>();
+    }
+};
+
+void sortReflectorRows(std::vector<size_t>& rows, std::vector<double>& values,
+    std::span<const double> accumulator) {
+    if (rows.size() < minimumContiguousReflectorSize || std::ranges::is_sorted(rows)) return;
+    std::ranges::sort(rows);
+    for (size_t index = 0; index < rows.size(); ++index) values[index] = accumulator[rows[index]];
 }
 
 size_t findRoot(size_t index, std::vector<size_t>& parent) {
@@ -738,6 +836,7 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
     _factor_reflector_rows.reserve(_m);
     _factor_reflector_values.reserve(_m);
 
+    const bool allowDenseAccumulator = _min_mn > 8 && _m >= minimumContiguousReflectorSize;
     bool leading_block_is_full_rank = true;
     size_t stamp = 1;
 
@@ -796,50 +895,12 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
                 _factor_reach.push_back(previous - 1);
         }
 
-        for (size_t ii = _factor_reach.size(); ii > 0; --ii) {
-            const size_t prev = _factor_reach[ii - 1];
-            const double beta = _ref_beta[prev];
-            if (beta == 0.0) {
-                continue;
-            }
-
-            const size_t ref_begin = _ref_ptr[prev];
-            const size_t ref_end = _ref_ptr[prev + 1];
-            double dot = 0.0;
-            const size_t* ridx = _ref_idx.data() + ref_begin;
-            const double* rval = _ref_val.data() + ref_begin;
-            const size_t rlen = ref_end - ref_begin;
-            for (size_t p = 0; p < rlen; ++p) {
-                dot += rval[p] * _factor_accumulator[ridx[p]];
-            }
-            if (std::abs(dot) <= drop_tolerance) {
-                continue;
-            }
-
-            const double scale = beta * dot;
-            if (!std::isfinite(scale)) {
-                for (size_t p = 0; p < rlen; ++p) {
-                    const size_t row = ridx[p];
-                    if (_factor_touched_marks[row] != stamp) {
-                        _factor_touched_marks[row] = stamp;
-                        _factor_touched_rows.push_back(row);
-                    }
-                }
-                applyScaledReflector(std::span(ridx, rlen), std::span(rval, rlen), beta,
-                    [&](size_t row) { return _factor_accumulator[row]; },
-                    [&](size_t row, double value) { _factor_accumulator[row] = value; });
-                continue;
-            }
-            for (size_t p = 0; p < rlen; ++p) {
-                const size_t row = ridx[p];
-                if (_factor_touched_marks[row] != stamp) {
-                    _factor_touched_marks[row] = stamp;
-                    _factor_touched_rows.push_back(row);
-                    _factor_accumulator[row] = 0.0;
-                }
-                _factor_accumulator[row] -= scale * rval[p];
-            }
-        }
+        const bool denseAccumulator = allowDenseAccumulator
+            && useDenseAccumulator(_factor_reach, _ref_ptr, _m, reach_stop);
+        FactorColumn columnAccumulator(_factor_accumulator, _factor_touched_rows,
+            _factor_touched_marks, stamp, denseAccumulator);
+        columnAccumulator.applyReflectors(_factor_reach, _ref_ptr, _ref_idx, _ref_val,
+            _ref_beta, drop_tolerance);
 
         const size_t r_limit = std::min(pivot, _min_mn);
         const auto appendRValue = [&](size_t row) {
@@ -878,6 +939,8 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
                 _factor_reflector_rows.push_back(row);
                 _factor_reflector_values.push_back(value);
             }
+            if (allowDenseAccumulator)
+                sortReflectorRows(_factor_reflector_rows, _factor_reflector_values, _factor_accumulator);
             const auto scaled = measureNorm(_factor_reflector_values);
             const double norm = scaled.scale * scaled.normalized;
             if (!std::isfinite(norm)) {
