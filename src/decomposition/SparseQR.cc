@@ -858,22 +858,9 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
 
         const size_t col_begin = _workspace_outer[col];
         const size_t col_end = _workspace_outer[col + 1];
-        bool found_diag = pivot >= _m;
-
-        size_t p = col_begin;
-        while (p < col_end || !found_diag) {
-            size_t row = pivot;
-            double value = 0.0;
-            if (p < col_end) {
-                row = _workspace_inner[p];
-                value = _workspace_val[p];
-                ++p;
-            } else {
-                found_diag = true;
-            }
-            if (row == pivot) {
-                found_diag = true;
-            }
+        for (size_t p = col_begin; p < col_end; ++p) {
+            const size_t row = _workspace_inner[p];
+            const double value = _workspace_val[p];
             if (_factor_touched_marks[row] != stamp) {
                 _factor_touched_marks[row] = stamp;
                 _factor_touched_rows.push_back(row);

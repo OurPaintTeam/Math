@@ -16,13 +16,20 @@ struct Case {
 
 SparseMatrix<> matrixFor(const Case& configuration) {
     const auto columns = configuration.columns;
-    const auto rows = configuration.shape == "arrow" ? 2 * columns + 2
+    const auto rows = configuration.shape == "arrow" || configuration.shape == "paired_band" ? 2 * columns + 2
         : configuration.shape == "block" ? columns + 4 : columns + 1;
     std::vector<Triplet<double>> entries;
     for (size_t column = 0; column < columns; ++column) {
         if (configuration.shape == "chain") {
             entries.emplace_back(column, column, -1);
             entries.emplace_back(column + 1, column, 1);
+        } else if (configuration.shape == "paired_band") {
+            const double a = 0.7 + 0.2 * std::sin(0.31 * column);
+            const double b = 0.5 + 0.3 * std::cos(0.23 * column);
+            entries.emplace_back(2 * column, column, -a);
+            entries.emplace_back(2 * column + 1, column, -b);
+            entries.emplace_back(2 * column + 2, column, a);
+            entries.emplace_back(2 * column + 3, column, b);
         } else if (configuration.shape == "arrow") {
             const double a = 0.7 + 0.2 * std::sin(0.31 * column);
             const double b = 0.5 + 0.3 * std::cos(0.23 * column);
@@ -83,7 +90,7 @@ TEST_P(SparseQRFillPerformance, FactorizationAndReusePreserveKnownSolutions) {
 
 std::vector<Case> cases() {
     std::vector<Case> result;
-    for (const auto* shape : {"arrow", "block", "chain"})
+    for (const auto* shape : {"arrow", "block", "chain", "paired_band"})
         for (size_t columns : {128, 512, 1024, 2048}) result.push_back({shape, columns});
     return result;
 }
