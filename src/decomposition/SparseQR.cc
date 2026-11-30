@@ -162,6 +162,55 @@ void sortReflectorRows(std::vector<size_t>& rows, std::vector<double>& values,
     for (size_t index = 0; index < rows.size(); ++index) values[index] = accumulator[rows[index]];
 }
 
+struct SingletonOrdering {
+    std::vector<size_t> columns;
+    std::vector<size_t> rows;
+};
+
+SingletonOrdering peelSingletonColumns(const SparseMatrix<>& matrix,
+    std::span<const size_t> columnCounts) {
+    const size_t rows = matrix.rows_size(), columns = matrix.cols_size();
+    if (columns < minimumRowPlanningSize || columns > rows
+        || std::ranges::find(columnCounts, size_t{1}) == columnCounts.end()) return {};
+    const auto& offsets = matrix.outerIndexData();
+    const auto& indices = matrix.innerIndexData();
+    std::vector<size_t> degrees(columnCounts.begin(), columnCounts.end()), remainingRows(columns, 0);
+    std::vector<size_t> rowOffsets(rows + 1, 0), rowColumns(indices.size()), queue;
+    for (size_t row : indices) ++rowOffsets[row + 1];
+    std::partial_sum(rowOffsets.begin(), rowOffsets.end(), rowOffsets.begin());
+    auto next = rowOffsets;
+    for (size_t column = 0; column < columns; ++column) {
+        if (degrees[column] == 1) queue.push_back(column);
+        for (size_t index = offsets[column]; index < offsets[column + 1]; ++index) {
+            const size_t row = indices[index];
+            rowColumns[next[row]++] = column;
+            remainingRows[column] ^= row;
+        }
+    }
+    SingletonOrdering result;
+    result.columns.reserve(columns);
+    result.rows.reserve(rows);
+    std::vector<bool> removed(rows, false);
+    for (size_t position = 0; position < queue.size(); ++position) {
+        const size_t column = queue[position];
+        if (degrees[column] != 1) continue;
+        const size_t row = remainingRows[column];
+        result.columns.push_back(column);
+        result.rows.push_back(row);
+        removed[row] = true;
+        for (size_t index = rowOffsets[row]; index < rowOffsets[row + 1]; ++index) {
+            const size_t neighbor = rowColumns[index];
+            if (degrees[neighbor] == 0) continue;
+            remainingRows[neighbor] ^= row;
+            if (--degrees[neighbor] == 1) queue.push_back(neighbor);
+        }
+    }
+    if (result.columns.size() != columns) return {};
+    for (size_t row = 0; row < rows; ++row)
+        if (!removed[row]) result.rows.push_back(row);
+    return result;
+}
+
 std::vector<size_t> makeRowSwaps(std::span<const size_t> ordered,
     std::vector<std::pair<size_t, size_t>>& swaps) {
     const size_t rows = ordered.size();
@@ -232,7 +281,7 @@ void permuteRows(std::span<const std::pair<size_t, size_t>> swaps, bool reverse,
             swap(first, second);
         }
     } else {
-        for (const auto [first, second] : swaps) swap(first, second);
+        for (const auto& [first, second] : swaps) swap(first, second);
     }
 }
 
@@ -450,7 +499,7 @@ SparseQR::SparseQR(const SparseQR& other)
       _factor_reflector_values(other._factor_reflector_values),
       _enable_numeric_pivoting(other._enable_numeric_pivoting),
       _use_default_threshold(other._use_default_threshold), _preprocessed(other._preprocessed),
-      _analyzed(other._analyzed) {}
+      _analyzed(other._analyzed), _triangular_pattern(other._triangular_pattern) {}
 
 SparseQR::SparseQR(SparseQR&& other) noexcept
     : _A(std::move(other._A)), _R_sparse(std::move(other._R_sparse)), _m(other._m), _n(other._n),
@@ -481,7 +530,7 @@ SparseQR::SparseQR(SparseQR&& other) noexcept
       _factor_reflector_values(std::move(other._factor_reflector_values)),
       _enable_numeric_pivoting(other._enable_numeric_pivoting),
       _use_default_threshold(other._use_default_threshold), _preprocessed(other._preprocessed),
-      _analyzed(other._analyzed) {}
+      _analyzed(other._analyzed), _triangular_pattern(other._triangular_pattern) {}
 
 SparseQR& SparseQR::operator=(const SparseQR& other) {
     SparseQR temp(other);
@@ -532,6 +581,7 @@ SparseQR& SparseQR::operator=(const SparseQR& other) {
     std::swap(_use_default_threshold, temp._use_default_threshold);
     std::swap(_preprocessed, temp._preprocessed);
     std::swap(_analyzed, temp._analyzed);
+    std::swap(_triangular_pattern, temp._triangular_pattern);
     return *this;
 }
 
@@ -584,6 +634,7 @@ SparseQR& SparseQR::operator=(SparseQR&& other) noexcept {
     std::swap(_use_default_threshold, temp._use_default_threshold);
     std::swap(_preprocessed, temp._preprocessed);
     std::swap(_analyzed, temp._analyzed);
+    std::swap(_triangular_pattern, temp._triangular_pattern);
     return *this;
 }
 
@@ -643,6 +694,7 @@ void SparseQR::resetAnalysis() {
     _perm_inv.clear();
     _row_swaps.clear();
     _private_row_pairs.clear();
+    _triangular_pattern = false;
     _workspace_outer.clear();
     _workspace_inner.clear();
     _workspace_val.clear();
@@ -771,7 +823,7 @@ void SparseQR::compressPrivateRows() {
     }
 }
 
-void SparseQR::buildPermutedWorkspace() {
+void SparseQR::buildPermutedWorkspace(const std::vector<size_t>& rowOrder) {
     _workspace_outer.assign(_n + 1, 0);
 
     const auto& a_outer = _A.outerIndexData();
@@ -800,6 +852,11 @@ void SparseQR::buildPermutedWorkspace() {
             a_values.begin() + static_cast<std::ptrdiff_t>(src_begin),
             a_values.begin() + static_cast<std::ptrdiff_t>(src_end),
             _workspace_val.begin() + static_cast<std::ptrdiff_t>(dst_begin));
+    }
+    if (!rowOrder.empty()) {
+        const auto positions = makeRowSwaps(rowOrder, _row_swaps);
+        for (size_t& row : _workspace_inner) row = positions[row];
+        return;
     }
     if (_min_mn < minimumRowPlanningSize) return;
     std::vector<size_t> degrees(_m, 0);
@@ -871,29 +928,35 @@ void SparseQR::analyzeStructure() {
         return;
     }
 
-    _perm = buildFallbackOrdering(_zero_cols, _active_cols, _col_counts);
+    auto singleton = peelSingletonColumns(_A, _col_counts);
+    _triangular_pattern = !singleton.rows.empty();
+    if (_triangular_pattern) {
+        _perm = std::move(singleton.columns);
+    } else {
+        _perm = buildFallbackOrdering(_zero_cols, _active_cols, _col_counts);
 
-    sparse_qr::CscPatternView<size_t> csc_view{
-        _m,
-        _n,
-        std::span<const size_t>(_A.outerIndexData()),
-        std::span<const size_t>(_A.innerIndexData())
-    };
-    sparse_qr::ColamdWorkspace<std::ptrdiff_t> colamd_workspace;
-    if (sparse_qr::computeColamdOrdering(csc_view, colamd_workspace)) {
-        const auto ordering = colamd_workspace.ordering();
-        if (ordering.size() == _n) {
-            bool valid = true;
-            for (size_t j = 0; j < ordering.size(); ++j) {
-                if (ordering[j] < 0 || static_cast<size_t>(ordering[j]) >= _n) {
-                    valid = false;
-                    break;
+        sparse_qr::CscPatternView<size_t> csc_view{
+            _m,
+            _n,
+            std::span<const size_t>(_A.outerIndexData()),
+            std::span<const size_t>(_A.innerIndexData())
+        };
+        sparse_qr::ColamdWorkspace<std::ptrdiff_t> colamd_workspace;
+        if (sparse_qr::computeColamdOrdering(csc_view, colamd_workspace)) {
+            const auto ordering = colamd_workspace.ordering();
+            if (ordering.size() == _n) {
+                bool valid = true;
+                for (size_t j = 0; j < ordering.size(); ++j) {
+                    if (ordering[j] < 0 || static_cast<size_t>(ordering[j]) >= _n) {
+                        valid = false;
+                        break;
+                    }
                 }
-            }
-            if (valid) {
-                _perm.resize(_n);
-                for (size_t j = 0; j < _n; ++j) {
-                    _perm[j] = static_cast<size_t>(ordering[j]);
+                if (valid) {
+                    _perm.resize(_n);
+                    for (size_t j = 0; j < _n; ++j) {
+                        _perm[j] = static_cast<size_t>(ordering[j]);
+                    }
                 }
             }
         }
@@ -904,8 +967,8 @@ void SparseQR::analyzeStructure() {
         _perm_inv[_perm[j]] = j;
     }
 
-    buildPermutedWorkspace();
-    buildColumnEliminationTree();
+    buildPermutedWorkspace(singleton.rows);
+    if (!_triangular_pattern) buildColumnEliminationTree();
     _analyzed = true;
 }
 
@@ -992,6 +1055,51 @@ void SparseQR::reorderFactorColumns(const std::vector<size_t>& columns) {
     _r_csc_val = std::move(values);
 }
 
+bool SparseQR::tryFactorizeTriangular(bool rankRevealing, FactorStorageBudget* budget) {
+    if (!_triangular_pattern) return false;
+    for (size_t column = 0; column < _n; ++column) {
+        double diagonal = 0;
+        for (size_t index = _workspace_outer[column]; index < _workspace_outer[column + 1]; ++index) {
+            const size_t row = _workspace_inner[index];
+            if (row > column) return false;
+            if (row == column) diagonal = _workspace_val[index];
+        }
+        if (diagonal == 0 || (rankRevealing && std::abs(diagonal) < _factorization_threshold)) return false;
+    }
+    if (!budget) {
+        _r_csc_inner.reserve(_workspace_val.size());
+        _r_csc_val.reserve(_workspace_val.size());
+    }
+    std::vector<size_t> entries;
+    const double dropTolerance = _factorization_threshold * std::numeric_limits<double>::epsilon();
+    bool leading = true;
+    for (size_t column = 0; column < _n; ++column) {
+        const size_t begin = _workspace_outer[column], end = _workspace_outer[column + 1];
+        entries.resize(end - begin);
+        std::iota(entries.begin(), entries.end(), begin);
+        std::ranges::sort(entries, [&](size_t first, size_t second) {
+            return _workspace_inner[first] < _workspace_inner[second];
+        });
+        _r_csc_outer[column] = _r_csc_val.size();
+        for (size_t index : entries) {
+            const size_t row = _workspace_inner[index];
+            const double value = _workspace_val[index];
+            if (row == column) _r_diag[column] = value;
+            if (std::abs(value) <= dropTolerance) continue;
+            if (budget) budget->appendR();
+            _r_csc_inner.push_back(row);
+            _r_csc_val.push_back(value);
+        }
+        if (std::abs(_r_diag[column]) >= _factorization_threshold) {
+            ++_numerical_rank;
+            if (leading) ++_leading_numerical_rank;
+        } else leading = false;
+    }
+    _r_csc_outer[_n] = _r_csc_val.size();
+    _R_sparse = SparseMatrix<>();
+    return true;
+}
+
 void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget) {
     if (!_analyzed) {
         throw std::runtime_error("Call analyze() before factorize().");
@@ -1030,6 +1138,9 @@ void SparseQR::factorizeNumeric(bool rankRevealing, FactorStorageBudget* budget)
     _r_csc_inner.clear();
     _r_csc_val.clear();
     _r_diag.assign(_min_mn, 0.0);
+
+    if (tryFactorizeTriangular(rankRevealing, budget)) return;
+    if (_etree.size() != _n) buildColumnEliminationTree();
 
     const size_t nnz_est = _workspace_val.size() * 2 + _min_mn;
     if (!budget) {

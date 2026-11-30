@@ -68,16 +68,18 @@ private:
     bool _use_default_threshold = true;
     bool _preprocessed = false;
     bool _analyzed = false;
+    bool _triangular_pattern = false;
 
     double computeDefaultThreshold() const;
     double resolvePivotThreshold() const;
     void preprocessProblem();
     void analyzeStructure();
-    void buildPermutedWorkspace();
+    void buildPermutedWorkspace(const std::vector<size_t>& rowOrder = {});
     std::vector<unsigned char> findPrivateRowPairs(const std::vector<size_t>& degrees);
     void compressPrivateRows();
     void buildColumnEliminationTree();
     void factorizeNumeric(bool rankRevealing = false, FactorStorageBudget* budget = nullptr);
+    bool tryFactorizeTriangular(bool rankRevealing, FactorStorageBudget* budget);
     void reorderFactorColumns(const std::vector<size_t>& columns);
     void clearFactorization();
     void resetAnalysis();
