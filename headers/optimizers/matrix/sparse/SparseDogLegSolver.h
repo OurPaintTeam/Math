@@ -12,8 +12,8 @@ class SparseDogLegSolver : public MatrixOptimizer {
 private:
     SparseLSMTask* c_task;
     std::vector<double> m_result;
-    SparseMatrix<> m_normalMatrix;
     std::unique_ptr<SparseQR> m_linearSolver;
+    bool m_regularizedSolve;
     bool converged;
     double currentError;
     double initialTrustRegionRadius;
@@ -27,12 +27,14 @@ private:
     int maxIterations;
     int performedIterations;
 
-    Matrix<> buildDogLegStep(const Matrix<>& gradient, const Matrix<>& gaussNewtonStep) const;
+    Matrix<> solveGaussNewtonStep(const SparseMatrix<>& jacobian, const Matrix<>& residuals);
+    Matrix<> buildDogLegStep(const Matrix<>& steepestDescentStep, const Matrix<>& gaussNewtonStep,
+                            double gaussNewtonNorm) const;
 
 public:
     SparseDogLegSolver(int maxIterations = 100,
                        double initialTrustRegionRadius = 1.0,
-                       double maxTrustRegionRadius = 100.0,
+                       double maxTrustRegionRadius = 1e16,
                        double eta = 1e-4,
                        double epsilon1 = 1e-8,
                        double epsilon2 = 1e-8,
