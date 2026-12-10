@@ -3,6 +3,7 @@
 
 #include "Function.h"
 #include <memory>
+#include <functional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -18,9 +19,11 @@ protected:
         FixCoordinate, SegmentInCircle, CircleRadius, EqualLength, EqualRadius, MidpointCoordinate,
         SymmetryAlong, SymmetryAcross, CoordinateDifference, CoordinateAverage, LineCircleTangent,
         CircleCircleTangent, ArcLineTangent, ArcArcTangent, CircleArcTangent, PointPointHorizontalDistance, PointPointVerticalDistance, PointOnArc, ArcMidpointX, ArcMidpointY, MidpointDifference, ArcArcMidpointX, ArcArcMidpointY, LineArcMidpointX, LineArcMidpointY,
-        PointCircleDistance, ArcAngle, PointArcDistance, SegmentArcDistance
+        PointCircleDistance, ArcAngle, PointArcDistance, SegmentArcDistance, Evaluated
     };
     ErrorFunction(Equation equation, std::vector<double*> coordinates, double target);
+    using Evaluator = std::function<long double(std::span<double* const>)>;
+    ErrorFunction(std::vector<double*> coordinates, Evaluator evaluator);
     static std::vector<double*> coordinatePointers(const std::vector<Variable*>& variables);
 private:
     struct State;

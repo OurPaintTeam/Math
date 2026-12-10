@@ -135,6 +135,8 @@ struct ErrorFunction::State {
             case Equation::ArcArcMidpointX: case Equation::ArcArcMidpointY: return 12;
             case Equation::SegmentInCircle:
                 throw std::logic_error("SegmentInCircle is unsupported");
+            case Equation::Evaluated:
+                throw std::logic_error("Evaluated residuals require an evaluator");
         }
         throw std::invalid_argument("Unknown constraint kind");
     }
@@ -352,19 +354,27 @@ struct ErrorFunction::State {
                 const Jet my = (x[5]-x[1])*Jet(0.5)+(x[5]-x[3])*Jet(0.5);
                 return (dx/length)*mx+(dy/length)*my;
             }
-            case Equation::SegmentInCircle: break;
+            case Equation::SegmentInCircle: case Equation::Evaluated: break;
         }
         throw std::logic_error("Unsupported constraint equation");
     }
 
     Equation kind;
     std::vector<double*> variables, unique;
+    Evaluator evaluator;
     double target, weight = 1;
     std::size_t revision = 0;
     mutable std::size_t invalidEvaluations = 0;
     mutable std::vector<double> cachedValues;
     mutable Jet result;
     mutable bool dirty = true;
+
+    double evaluatedValue(const std::vector<double*>& derivatives, bool weighted) const {
+        if (weighted && weight == 0) return 0;
+        const double converted = checked(evaluator(derivatives) * (weighted ? weight : 1));
+        if (!std::isfinite(converted)) ++invalidEvaluations;
+        return converted;
+    }
 
     const Jet& current() const {
         bool changed = dirty || cachedValues.size() != variables.size();
@@ -401,7 +411,8 @@ struct ErrorFunction::State {
 
 ErrorFunction::ErrorFunction(Equation kind, std::vector<double*> variables, double target)
     : _state(std::make_shared<State>()) {
-    if (variables.size() != State::arity(kind)) throw std::invalid_argument("Wrong constraint variable count");
+    if (kind != Equation::Evaluated && variables.size() != State::arity(kind))
+        throw std::invalid_argument("Wrong constraint variable count");
     State::validateTarget(kind,target);
     for (double* variable : variables) {
         if (!variable || !std::isfinite(*variable)) throw std::invalid_argument("Constraint coordinates must be finite and non-null");
@@ -414,7 +425,13 @@ ErrorFunction::ErrorFunction(Equation kind, std::vector<double*> variables, doub
     _state->target = target;
     for (double* coordinate : _state->variables) _variables.emplace_back(coordinate);
 }
+ErrorFunction::ErrorFunction(std::vector<double*> coordinates, Evaluator evaluator)
+    : ErrorFunction(Equation::Evaluated, std::move(coordinates), 0) {
+    if (!evaluator) throw std::invalid_argument("Null scalar evaluator");
+    _state->evaluator = std::move(evaluator);
+}
 double ErrorFunction::evaluate() const {
+    if (_state->kind == Equation::Evaluated) return _state->evaluatedValue(_withRespectTo, _weighted);
     if (_weighted && weight() == 0) return 0;
     if (_withRespectTo.empty()) return _weighted ? weightedValue() : checked(_state->current().value);
     const auto i = _state->index(_withRespectTo[0]);
@@ -432,6 +449,10 @@ double ErrorFunction::evaluate() const {
 }
 ErrorFunction::Gradient ErrorFunction::gradient() const {
     Gradient result;
+    if (_state->kind == Equation::Evaluated) {
+        for (auto* coordinate : _state->unique) result[coordinate] = _state->evaluatedValue({coordinate}, false);
+        return result;
+    }
     const auto& jet = _state->current();
     for (std::size_t i = 0; i < _state->unique.size(); ++i) {
         const double value = checked(jet.g[i]);
@@ -441,6 +462,7 @@ ErrorFunction::Gradient ErrorFunction::gradient() const {
     return result;
 }
 double ErrorFunction::secondDerivative(double* first, double* second) const {
+    if (_state->kind == Equation::Evaluated) return _state->evaluatedValue({first, second}, false);
     const auto i = _state->index(first), j = _state->index(second);
     if (i == _state->unique.size() || j == _state->unique.size()) return 0;
     const double value = checked(_state->current().h[i*N+j]);
@@ -472,6 +494,7 @@ void ErrorFunction::setWeight(double weight) {
     ++_state->revision;
 }
 double ErrorFunction::weightedValue() const {
+    if (_state->kind == Equation::Evaluated) return _state->evaluatedValue({}, true);
     if (weight() == 0) return 0;
     const double result = checked(_state->current().value*static_cast<long double>(weight()));
     if (!std::isfinite(result)) ++_state->invalidEvaluations;
@@ -479,6 +502,11 @@ double ErrorFunction::weightedValue() const {
 }
 ErrorFunction::Gradient ErrorFunction::weightedGradient() const {
     if (weight() == 0) { Gradient g; for (double* v : variables()) g[v] = 0; return g; }
+    if (_state->kind == Equation::Evaluated) {
+        Gradient g;
+        for (auto* coordinate : _state->unique) g[coordinate] = _state->evaluatedValue({coordinate}, true);
+        return g;
+    }
     Gradient g;
     const auto& jet = _state->current();
     for (std::size_t i = 0; i < _state->unique.size(); ++i) {
