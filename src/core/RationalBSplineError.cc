@@ -1,5 +1,6 @@
 #include "RationalBSplineError.h"
 #include "BSpline.h"
+#include "BSplineBasis.h"
 #include <algorithm>
 
 namespace {
@@ -23,35 +24,25 @@ struct SplineEquation {
             throw std::invalid_argument("Spline argument must have a distinct variable");
     }
 
-    long double evaluate(std::span<double* const> derivatives) const {
-        auto* argument = variables.back();
-        double t = *argument;
-        if (!std::isfinite(t) || (argumentPeriod == 0 && (t < 0 || t > 1)))
+    Math::detail::Residual operator()(auto value) const {
+        auto t = value(variables.back());
+        if (!std::isfinite(t.value) || (argumentPeriod == 0 && (t.value < 0 || t.value > 1)))
             throw FunctionDomainError("Spline equation argument outside its domain");
         if (argumentPeriod > 0) {
-            t = std::fmod(t, argumentPeriod);
-            if (t < 0) t += argumentPeriod;
-            t /= argumentPeriod;
+            // Wrapping translates the parameter by a constant on each period.
+            double wrapped = std::fmod(*variables.back(), argumentPeriod);
+            if (wrapped < 0) wrapped += argumentPeriod;
+            t.value = wrapped;
+            t = t / argumentPeriod;
         }
         const double first = knots[degree], last = knots[weights.size()];
-        const double u = std::lerp(first, last, t);
-        const long double scale = (static_cast<long double>(last) - first) /
-            (argumentPeriod > 0 ? argumentPeriod : 1);
-        const auto isArgument = [argument](double* v) { return v == argument; };
-        const auto order = std::count_if(derivatives.begin(), derivatives.end(), isArgument);
-        if (derivatives.size() == 2 && order == 0) return 0;
-        long double result = derivatives.empty() ? *variables[0]
-            : derivatives.size() == 1 && derivatives.front() == variables[0] ? 1 : 0;
-        for (const auto& term : rationalBSplineBasis(degree, knots, weights, u)) {
-            auto* coefficientVariable = variables[term.index + 1];
-            if (derivatives.empty()) result -= term.coefficient * *coefficientVariable;
-            else if (derivatives.size() == 1)
-                result -= isArgument(derivatives.front()) ? term.firstDerivative * scale * *coefficientVariable
-                    : derivatives.front() == coefficientVariable ? term.coefficient : 0;
-            else if (order == 2) result -= term.secondDerivative * scale * scale * *coefficientVariable;
-            else if (derivatives[isArgument(derivatives[0]) ? 1 : 0] == coefficientVariable)
-                result -= term.firstDerivative * scale;
-        }
+        auto u = first + (static_cast<long double>(last) - first) * t;
+        // Match the public basis evaluator at span boundaries.
+        u.value = std::lerp(first, last, static_cast<double>(t.value));
+        auto result = value(variables.front());
+        Math::detail::forEachBasisTerm(degree, knots, weights, u.value, u, [&](std::size_t i, const auto& term) {
+            result = result - term * value(variables[i + 1]);
+        });
         return result;
     }
 };
@@ -60,6 +51,5 @@ struct SplineEquation {
 
 RationalBSplineError::RationalBSplineError(std::vector<double*> variables, unsigned degree,
     std::vector<double> knots, std::vector<double> weights, double argumentPeriod)
-    : ErrorFunction(variables,
-        [equation = std::make_shared<SplineEquation>(degree, std::move(knots), std::move(weights), variables, argumentPeriod)]
-        (std::span<double* const> derivatives) { return equation->evaluate(derivatives); }) {}
+    : ErrorFunction(variables, Math::detail::JetError::evaluator(
+          SplineEquation(degree, std::move(knots), std::move(weights), variables, argumentPeriod))) {}

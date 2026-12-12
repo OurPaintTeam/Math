@@ -119,8 +119,8 @@ using Residual = Jet<3>;
 class JetError : public ErrorFunction {
 public:
     template<class Expression>
-    JetError(std::vector<double*> variables, Expression expression)
-        : ErrorFunction(std::move(variables), [expression = std::move(expression)](std::span<double* const> diff) {
+    static Evaluator evaluator(Expression expression) {
+        return [expression = std::move(expression)](std::span<double* const> diff) {
             const auto result = expression([&](double* coordinate) {
                 Residual x(*coordinate);
                 for (std::size_t i = 0; i < diff.size(); ++i)
@@ -129,7 +129,12 @@ public:
             });
             if (!std::isfinite(result.value)) return static_cast<long double>(undefined);
             return diff.empty() ? result.value : diff.size() == 1 ? result.g[0] : result.h[1];
-        }) {}
+        };
+    }
+
+    template<class Expression>
+    JetError(std::vector<double*> variables, Expression expression)
+        : ErrorFunction(std::move(variables), evaluator(std::move(expression))) {}
 };
 } // namespace Math::detail
 #endif
