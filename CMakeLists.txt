@@ -27,6 +27,7 @@ set(EIGEN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(MATH_CORE_SOURCES
         src/core/Function.cc
         src/core/ErrorFunctions.cc
+        src/core/Jet.h
         src/core/BSpline.cc
         src/core/RationalBSplineError.cc
 )
