@@ -30,6 +30,7 @@ set(MATH_CORE_SOURCES
         src/core/Jet.h
         src/core/BSpline.cc
         src/core/RationalBSplineError.cc
+        src/core/EllipseErrors.cc
         src/core/CurveContinuity.cc
 )
 
@@ -43,6 +44,7 @@ set(MATH_CORE_HEADERS
         headers/core/ErrorFunction.h
         headers/core/BSpline.h
         headers/core/RationalBSplineError.h
+        headers/core/EllipseErrors.h
         headers/core/CurveContinuity.h
 )
 
