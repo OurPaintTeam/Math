@@ -30,6 +30,7 @@ set(MATH_CORE_SOURCES
         src/core/Jet.h
         src/core/BSpline.cc
         src/core/RationalBSplineError.cc
+        src/core/CurveContinuity.cc
 )
 
 set(MATH_DECOMPOSITION_SOURCES
@@ -42,6 +43,7 @@ set(MATH_CORE_HEADERS
         headers/core/ErrorFunction.h
         headers/core/BSpline.h
         headers/core/RationalBSplineError.h
+        headers/core/CurveContinuity.h
 )
 
 set(MATH_LINEAR_ALGEBRA_HEADERS
