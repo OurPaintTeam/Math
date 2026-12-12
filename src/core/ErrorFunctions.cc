@@ -1,4 +1,4 @@
-#include "ErrorFunction.h"
+#include "Jet.h"
 #include <array>
 #include <algorithm>
 #include <cmath>
@@ -9,100 +9,9 @@
 
 namespace {
 constexpr std::size_t N = 12;
-constexpr double undefined = std::numeric_limits<double>::infinity();
-
-// Second-order forward differentiation of the same expression used for values.
-// Seeds are coordinate identities, so repeated arguments sum automatically.
-struct Jet {
-    long double value = 0;
-    std::array<long double, N> g{};
-    std::array<long double, N * N> h{};
-    Jet(long double v = 0) : value(v) {}
-};
-long double euclideanNorm(std::span<const long double> coordinates) {
-    long double scale = 0;
-    for (long double coordinate : coordinates) {
-        const long double magnitude = std::abs(coordinate);
-        if (!std::isfinite(magnitude)) return magnitude;
-        scale = std::max(scale,magnitude);
-    }
-    if (scale == 0) return 0;
-    // Scaling also keeps intermediates finite when long double has double's range.
-    long double sumSquares = 0;
-    for (long double coordinate : coordinates) {
-        const long double scaled = coordinate/scale;
-        sumSquares += scaled*scaled;
-    }
-    return scale*std::sqrt(sumSquares);
-}
-Jet operator+(const Jet& a, const Jet& b) {
-    Jet r(a.value + b.value);
-    for (std::size_t i = 0; i < N; ++i) r.g[i] = a.g[i] + b.g[i];
-    for (std::size_t i = 0; i < N*N; ++i) r.h[i] = a.h[i] + b.h[i];
-    return r;
-}
-Jet operator-(const Jet& a, const Jet& b) {
-    Jet r(a.value - b.value);
-    for (std::size_t i = 0; i < N; ++i) r.g[i] = a.g[i] - b.g[i];
-    for (std::size_t i = 0; i < N*N; ++i) r.h[i] = a.h[i] - b.h[i];
-    return r;
-}
-Jet operator*(const Jet& a, const Jet& b) {
-    Jet r(a.value * b.value);
-    for (std::size_t i = 0; i < N; ++i) {
-        r.g[i] = a.g[i]*b.value + a.value*b.g[i];
-        for (std::size_t j = 0; j < N; ++j)
-            r.h[i*N+j] = a.h[i*N+j]*b.value + a.g[i]*b.g[j] +
-                         a.g[j]*b.g[i] + a.value*b.h[i*N+j];
-    }
-    return r;
-}
-Jet operator/(const Jet& a, const Jet& b) {
-    Jet r(a.value / b.value);
-    for (std::size_t i = 0; i < N; ++i) r.g[i] = (a.g[i] - r.value*b.g[i])/b.value;
-    for (std::size_t i = 0; i < N; ++i)
-        for (std::size_t j = 0; j < N; ++j)
-            r.h[i*N+j] = (a.h[i*N+j] - r.g[i]*b.g[j] - r.g[j]*b.g[i] -
-                         r.value*b.h[i*N+j])/b.value;
-    return r;
-}
-Jet norm(const Jet& x, const Jet& y) {
-    const std::array<long double,2> coordinates{x.value,y.value};
-    const long double length = euclideanNorm(coordinates);
-    if (length == 0) return Jet(0); // Selected zero subgradient at the norm cusp.
-    Jet r(length);
-    const long double ux = x.value/length, uy = y.value/length;
-    for (std::size_t i = 0; i < N; ++i) r.g[i] = ux*x.g[i] + uy*y.g[i];
-    for (std::size_t i = 0; i < N; ++i)
-        for (std::size_t j = 0; j < N; ++j)
-            r.h[i*N+j] = ux*x.h[i*N+j] + uy*y.h[i*N+j] +
-                ((uy*x.g[i] - ux*y.g[i])*(uy*x.g[j] - ux*y.g[j]))/length;
-    return r;
-}
-
-Jet arcTangent2(const Jet& y, const Jet& x) {
-    const long double length = std::hypot(x.value, y.value);
-    if (length == 0) return Jet(undefined);
-    const long double ux = x.value / length, uy = y.value / length;
-    Jet r(std::atan2(y.value, x.value));
-    for (std::size_t i = 0; i < N; ++i)
-        r.g[i] = (ux * y.g[i] - uy * x.g[i]) / length;
-    for (std::size_t i = 0; i < N; ++i)
-        for (std::size_t j = 0; j < N; ++j)
-            r.h[i*N+j] = (ux * y.h[i*N+j] - uy * x.h[i*N+j]
-                - (ux * x.g[i] + uy * y.g[i]) * r.g[j]
-                - (ux * x.g[j] + uy * y.g[j]) * r.g[i]) / length;
-    return r;
-}
-
-Jet squareRoot(const Jet& x) {
-    Jet r(std::sqrt(x.value));
-    for (std::size_t i = 0; i < N; ++i) r.g[i] = x.g[i] / (2 * r.value);
-    for (std::size_t i = 0; i < N; ++i)
-        for (std::size_t j = 0; j < N; ++j)
-            r.h[i*N+j] = (x.h[i*N+j] - 2*r.g[i]*r.g[j]) / (2 * r.value);
-    return r;
-}
+using Jet = Math::detail::Jet<N>;
+using Math::detail::undefined;
+using Math::detail::euclideanNorm;
 
 double checked(long double value) {
     if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<double>::max()) return undefined;
@@ -135,6 +44,8 @@ struct ErrorFunction::State {
             case Equation::ArcArcMidpointX: case Equation::ArcArcMidpointY: return 12;
             case Equation::SegmentInCircle:
                 throw std::logic_error("SegmentInCircle is unsupported");
+            case Equation::Evaluated:
+                throw std::logic_error("Evaluated residuals require an evaluator");
         }
         throw std::invalid_argument("Unknown constraint kind");
     }
@@ -352,19 +263,27 @@ struct ErrorFunction::State {
                 const Jet my = (x[5]-x[1])*Jet(0.5)+(x[5]-x[3])*Jet(0.5);
                 return (dx/length)*mx+(dy/length)*my;
             }
-            case Equation::SegmentInCircle: break;
+            case Equation::SegmentInCircle: case Equation::Evaluated: break;
         }
         throw std::logic_error("Unsupported constraint equation");
     }
 
     Equation kind;
     std::vector<double*> variables, unique;
+    Evaluator evaluator;
     double target, weight = 1;
     std::size_t revision = 0;
     mutable std::size_t invalidEvaluations = 0;
     mutable std::vector<double> cachedValues;
     mutable Jet result;
     mutable bool dirty = true;
+
+    double evaluatedValue(const std::vector<double*>& derivatives, bool weighted) const {
+        if (weighted && weight == 0) return 0;
+        const double converted = checked(evaluator(derivatives) * (weighted ? weight : 1));
+        if (!std::isfinite(converted)) ++invalidEvaluations;
+        return converted;
+    }
 
     const Jet& current() const {
         bool changed = dirty || cachedValues.size() != variables.size();
@@ -401,7 +320,8 @@ struct ErrorFunction::State {
 
 ErrorFunction::ErrorFunction(Equation kind, std::vector<double*> variables, double target)
     : _state(std::make_shared<State>()) {
-    if (variables.size() != State::arity(kind)) throw std::invalid_argument("Wrong constraint variable count");
+    if (kind != Equation::Evaluated && variables.size() != State::arity(kind))
+        throw std::invalid_argument("Wrong constraint variable count");
     State::validateTarget(kind,target);
     for (double* variable : variables) {
         if (!variable || !std::isfinite(*variable)) throw std::invalid_argument("Constraint coordinates must be finite and non-null");
@@ -414,7 +334,13 @@ ErrorFunction::ErrorFunction(Equation kind, std::vector<double*> variables, doub
     _state->target = target;
     for (double* coordinate : _state->variables) _variables.emplace_back(coordinate);
 }
+ErrorFunction::ErrorFunction(std::vector<double*> coordinates, Evaluator evaluator)
+    : ErrorFunction(Equation::Evaluated, std::move(coordinates), 0) {
+    if (!evaluator) throw std::invalid_argument("Null scalar evaluator");
+    _state->evaluator = std::move(evaluator);
+}
 double ErrorFunction::evaluate() const {
+    if (_state->kind == Equation::Evaluated) return _state->evaluatedValue(_withRespectTo, _weighted);
     if (_weighted && weight() == 0) return 0;
     if (_withRespectTo.empty()) return _weighted ? weightedValue() : checked(_state->current().value);
     const auto i = _state->index(_withRespectTo[0]);
@@ -432,6 +358,10 @@ double ErrorFunction::evaluate() const {
 }
 ErrorFunction::Gradient ErrorFunction::gradient() const {
     Gradient result;
+    if (_state->kind == Equation::Evaluated) {
+        for (auto* coordinate : _state->unique) result[coordinate] = _state->evaluatedValue({coordinate}, false);
+        return result;
+    }
     const auto& jet = _state->current();
     for (std::size_t i = 0; i < _state->unique.size(); ++i) {
         const double value = checked(jet.g[i]);
@@ -441,6 +371,7 @@ ErrorFunction::Gradient ErrorFunction::gradient() const {
     return result;
 }
 double ErrorFunction::secondDerivative(double* first, double* second) const {
+    if (_state->kind == Equation::Evaluated) return _state->evaluatedValue({first, second}, false);
     const auto i = _state->index(first), j = _state->index(second);
     if (i == _state->unique.size() || j == _state->unique.size()) return 0;
     const double value = checked(_state->current().h[i*N+j]);
@@ -472,6 +403,7 @@ void ErrorFunction::setWeight(double weight) {
     ++_state->revision;
 }
 double ErrorFunction::weightedValue() const {
+    if (_state->kind == Equation::Evaluated) return _state->evaluatedValue({}, true);
     if (weight() == 0) return 0;
     const double result = checked(_state->current().value*static_cast<long double>(weight()));
     if (!std::isfinite(result)) ++_state->invalidEvaluations;
@@ -479,6 +411,11 @@ double ErrorFunction::weightedValue() const {
 }
 ErrorFunction::Gradient ErrorFunction::weightedGradient() const {
     if (weight() == 0) { Gradient g; for (double* v : variables()) g[v] = 0; return g; }
+    if (_state->kind == Equation::Evaluated) {
+        Gradient g;
+        for (auto* coordinate : _state->unique) g[coordinate] = _state->evaluatedValue({coordinate}, true);
+        return g;
+    }
     Gradient g;
     const auto& jet = _state->current();
     for (std::size_t i = 0; i < _state->unique.size(); ++i) {
