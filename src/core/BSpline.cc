@@ -1,4 +1,5 @@
 #include "BSpline.h"
+#include "Jet.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -34,49 +35,36 @@ std::vector<RationalBSplineTerm> rationalBSplineBasis(unsigned degree,
     const std::size_t span = parameter == last ?
         std::lower_bound(knots.begin() + degree, knots.begin() + end + 1, parameter) - knots.begin() - 1 :
         std::upper_bound(knots.begin() + degree, knots.begin() + end + 1, parameter) - knots.begin() - 1;
-    std::vector<long double> values(degree + 1), firsts(degree + 1), seconds(degree + 1);
-    std::vector<long double> left(degree + 1), right(degree + 1);
-    values[0] = 1;
+    // Differentiate the same basis recurrence three times by seeding the
+    // parameter at both levels. The outer gradient of the inner Hessian is B'''.
+    using Scalar = Math::detail::Jet<1>;
+    using Basis = Math::detail::Jet<1, Scalar>;
+    const auto u = Basis::variable(Scalar::variable(parameter));
+    std::vector<Basis> values(degree + 1);
+    values[0] = Scalar(1);
     for (std::size_t j = 1; j <= degree; ++j) {
-        left[j] = static_cast<long double>(parameter) - knots[span + 1 - j];
-        right[j] = static_cast<long double>(knots[span + j]) - parameter;
-        long double saved = 0, savedFirst = 0, savedSecond = 0;
+        Basis saved;
         for (std::size_t r = 0; r < j; ++r) {
-            const long double denominator = right[r + 1] + left[j - r];
-            const long double term = values[r] / denominator;
-            const long double termFirst = firsts[r] / denominator, termSecond = seconds[r] / denominator;
-            values[r] = saved + right[r + 1] * term;
-            firsts[r] = savedFirst + right[r + 1] * termFirst - term;
-            seconds[r] = savedSecond + right[r + 1] * termSecond - 2 * termFirst;
-            saved = left[j - r] * term;
-            savedFirst = left[j - r] * termFirst + term;
-            savedSecond = left[j - r] * termSecond + 2 * termFirst;
+            const Scalar left = knots[span + 1 + r - j], right = knots[span + 1 + r];
+            const auto term = values[r] / (right - left);
+            values[r] = saved + (right - u) * term;
+            saved = (u - left) * term;
         }
         values[j] = saved;
-        firsts[j] = savedFirst;
-        seconds[j] = savedSecond;
     }
 
-    double maxWeight = 0;
-    for (std::size_t j = 0; j <= degree; ++j)
-        maxWeight = std::max(maxWeight, weights[span - degree + j]);
-    long double denominator = 0, denominatorFirst = 0, denominatorSecond = 0;
+    const auto local = weights.subspan(span - degree, degree + 1);
+    const auto maxWeight = *std::max_element(local.begin(), local.end());
+    Basis denominator;
     for (std::size_t j = 0; j <= degree; ++j) {
-        const long double weight = static_cast<long double>(weights[span - degree + j]) / maxWeight;
-        values[j] *= weight;
-        firsts[j] *= weight;
-        seconds[j] *= weight;
-        denominator += values[j];
-        denominatorFirst += firsts[j];
-        denominatorSecond += seconds[j];
+        values[j] = values[j] * Scalar(static_cast<long double>(local[j]) / maxWeight);
+        denominator = denominator + values[j];
     }
     std::vector<RationalBSplineTerm> result;
     result.reserve(degree + 1);
     for (std::size_t j = 0; j <= degree; ++j) {
-        const auto value = values[j] / denominator;
-        const auto first = (firsts[j] - value * denominatorFirst) / denominator;
-        const auto second = (seconds[j] - 2 * first * denominatorFirst - value * denominatorSecond) / denominator;
-        result.push_back({span - degree + j, value, first, second});
+        const auto term = values[j] / denominator;
+        result.push_back({span - degree + j, term.value.value, term.value.g[0], term.value.h[0], term.g[0].h[0]});
     }
     return result;
 }
