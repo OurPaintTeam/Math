@@ -12,14 +12,12 @@ class SparseNewtonGaussSolver : public MatrixOptimizer {
 private:
     SparseLSMTask* c_task;
     std::vector<double> m_result;
-    SparseMatrix<> m_normalMatrix;
     std::unique_ptr<SparseQR> m_linearSolver;
     bool converged;
     double currentError;
     double epsilon1;
     double epsilon2;
     double errorTolerance;
-    double linearSolverDamping;
     int maxIterations;
     int performedIterations;
 
@@ -28,7 +26,7 @@ public:
                             double epsilon1 = 1e-8,
                             double epsilon2 = 1e-8,
                             double errorTolerance = 1e-8,
-                            double linearSolverDamping = 1e-8);
+                            double linearSolverDamping = 1e-8); // Retained for source compatibility; no damping is used.
 
     void setTask(TaskMatrix* task) override;
 
