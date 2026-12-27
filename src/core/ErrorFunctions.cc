@@ -255,8 +255,17 @@ struct ErrorFunction::State {
                 const Jet ex = x[6]-x[4], ey = x[7]-x[5], otherLength = norm(ex,ey);
                 if (length.value == 0 || otherLength.value == 0) return Jet(undefined);
                 const Jet ux = dx/length, uy = dy/length, vx = ex/otherLength, vy = ey/otherLength;
-                if (kind == Equation::Parallel) return ux*vy-uy*vx;
-                return ux*vx+uy*vy - Jet(kind == Equation::Angle ? std::cos(target) : 0);
+                const Jet sine = ux*vy-uy*vx;
+                if (kind == Equation::Parallel) return sine;
+                const Jet angle = arcTangent2(sine, ux*vx+uy*vy);
+                // Fold clockwise and counterclockwise angles onto [0, pi]. At
+                // collinearity use a one-sided derivative rather than a zero row.
+                const Jet magnitude = angle.value < 0 ? Jet(0)-angle : angle;
+                // Match the exact coordinate axes when the caller supplied a canonical double angle.
+                constexpr auto pi = std::numbers::pi_v<long double>;
+                const long double goal = kind == Equation::Perpendicular || target == std::numbers::pi/2 ? pi/2
+                                       : target == std::numbers::pi ? pi : target;
+                return Jet(goal) - magnitude;
             }
             case Equation::ArcBisector: {
                 const Jet dx = x[2]-x[0], dy = x[3]-x[1], length = norm(dx,dy);

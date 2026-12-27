@@ -192,6 +192,38 @@ TEST(LineLineAngleFunctionTest, GradientMatchesFiniteDifference) {
     expectGradientsNear(f.gradient(), finiteDifferenceGradient(f, vars), vars, 2e-5);
 }
 
+TEST(LineLineAngleFunctionTest, CollinearStartsGiveAOneSidedAngularDerivative) {
+    double ax = 0, ay = 0, bx = 2, by = 0, cx = 0, cy = 3, dx = 0, dy = 3;
+    const std::vector<VAR> vars{&ax, &ay, &bx, &by, &cx, &cy, &dx, &dy};
+    const double pi = std::acos(-1.0);
+    SectionSectionPerpendicularError perpendicular(vars);
+    SectionSectionAngleError angle(vars, pi / 3);
+    for (double direction : {-1.0, 1.0}) {
+        dx = direction * 2;
+        SectionSectionAngleError aligned(vars, direction > 0 ? 0 : pi);
+        EXPECT_TRUE(aligned.satisfied(0));
+        for (ErrorFunction* constraint : std::array<ErrorFunction*, 2>{&perpendicular, &angle}) {
+            const double target = constraint == &angle ? pi / 3 : pi / 2;
+            const double value = constraint->evaluate();
+            EXPECT_NEAR(value, target - (direction > 0 ? 0 : pi), 1e-14);
+            const double derivative = constraint->gradient().at(&dy);
+            EXPECT_NEAR(derivative, -direction / 2, 1e-14);
+            constexpr double h = 1e-6;
+            dy = 3 + h;
+            EXPECT_NEAR((constraint->evaluate() - value) / h, derivative, 1e-8);
+            const double above = constraint->evaluate();
+            dy = 3 - h;
+            EXPECT_NEAR(constraint->evaluate(), above, 1e-14);
+            dy = 3;
+        }
+    }
+    dx = 0;
+    dy = 5;
+    angle.setTarget(pi / 2);
+    EXPECT_TRUE(angle.satisfied(0));
+    EXPECT_TRUE(perpendicular.satisfied(0));
+}
+
 TEST(SharedPointGradientTest, LineConstraintsAccumulateBothContributions) {
     double ax = 1, ay = 2, bx = 4, by = 3, cx = 6, cy = 7;
     const std::vector<VAR> vars = {&ax, &ay, &bx, &by, &bx, &by, &cx, &cy};
@@ -310,9 +342,9 @@ TEST(DegenerateRequirementFunctionTest, ShortNonzeroLinesCannotHideOrientationEr
     EQ(perpendicular.evaluate(), 0);
     dx = dy; dy = 0;
     EQ(parallel.evaluate(), 0);
-    EQ(perpendicular.evaluate(), 1);
+    EQ(perpendicular.evaluate(), std::acos(-1.0) / 2);
     SectionSectionAngleError angle(vars, 1);
-    EQ(angle.evaluate(), 1 - std::cos(1.0));
+    EQ(angle.evaluate(), 1);
 }
 
 TEST(ArcCenterOnPerpendicularFunctionTest, CenterAtMidpointOfNonzeroChordIsDefined) {
