@@ -67,9 +67,9 @@ void SparseNewtonGaussSolver::optimize() {
         }
 
         Matrix<> step;
-        try {
+        if (m_linearSolver->rank() == m_normalMatrix.cols_size()) {
             step = m_linearSolver->solve(negativeGradient, 0.0);
-        } catch (const std::runtime_error&) {
+        } else {
             step = m_linearSolver->pseudoInverse(linearSolverDamping) * negativeGradient;
         }
 

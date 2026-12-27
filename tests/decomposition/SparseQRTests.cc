@@ -431,7 +431,7 @@ TEST(SparseQRTests, setPivotThresholdControlsNumericalRank) {
     EXPECT_EQ(qr.rank(1.0e-7), 2u);
 }
 
-TEST(SparseQRTests, solveRejectsUnderdeterminedSystemsExplicitly) {
+TEST(SparseQRTests, solveReturnsMinimumNormForUnderdeterminedSystems) {
     Matrix<double> dense = {
         {1.0, 0.0, 2.0},
         {0.0, 3.0, 4.0}
@@ -444,15 +444,14 @@ TEST(SparseQRTests, solveRejectsUnderdeterminedSystemsExplicitly) {
     b(0, 0) = 1.0;
     b(1, 0) = 2.0;
 
-    try {
-        (void)qr.solve(b, 0.0);
-        FAIL() << "Expected solve() to reject underdetermined systems.";
-    } catch (const std::runtime_error& err) {
-        EXPECT_NE(std::string(err.what()).find("pseudoInverse"), std::string::npos);
-    }
+    const auto x = qr.solve(b, 0.0);
+    EXPECT_NEAR(x(0, 0), 9.0 / 61, 1e-12);
+    EXPECT_NEAR(x(1, 0), 6.0 / 61, 1e-12);
+    EXPECT_NEAR(x(2, 0), 26.0 / 61, 1e-12);
+    EXPECT_NEAR((dense*x-b).norm(), 0, 1e-12);
 }
 
-TEST(SparseQRTests, solveRejectsRankDeficientSystemsExplicitly) {
+TEST(SparseQRTests, solveReturnsMinimumNormForRankDeficientSystems) {
     Matrix<double> dense = {
         {1.0, 2.0, 3.0},
         {2.0, 4.0, 6.0},
@@ -469,12 +468,11 @@ TEST(SparseQRTests, solveRejectsRankDeficientSystemsExplicitly) {
     b(2, 0) = 3.0;
     b(3, 0) = 4.0;
 
-    try {
-        (void)qr.solve(b, 0.0);
-        FAIL() << "Expected solve() to reject rank-deficient systems.";
-    } catch (const std::runtime_error& err) {
-        EXPECT_NE(std::string(err.what()).find("rank-deficient"), std::string::npos);
-    }
+    const auto x = qr.solve(b, 0.0);
+    EXPECT_NEAR(x(0, 0), -3, 1e-12);
+    EXPECT_NEAR(x(1, 0), 2.6, 1e-12);
+    EXPECT_NEAR(x(2, 0), -0.4, 1e-12);
+    EXPECT_NEAR((dense.transpose()*(dense*x-b)).norm(), 0, 1e-12);
 }
 
 TEST(SparseQRTests, pseudoInverseTallFullRankHasExpectedShapeAndAction) {

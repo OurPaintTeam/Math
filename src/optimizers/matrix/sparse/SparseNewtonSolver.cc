@@ -1,4 +1,5 @@
 #include "sparse/SparseNewtonSolver.h"
+#include <algorithm>
 
 #include <cmath>
 #include <memory>
@@ -8,14 +9,13 @@ SparseNewtonSolver::SparseNewtonSolver(int maxIterations,
                                        double epsilon1,
                                        double epsilon2,
                                        double errorTolerance,
-                                       double linearSolverDamping)
+                                       double /*linearSolverDamping*/)
     : c_task(nullptr),
       converged(false),
       currentError(0.0),
       epsilon1(epsilon1),
       epsilon2(epsilon2),
       errorTolerance(errorTolerance),
-      linearSolverDamping(linearSolverDamping),
       maxIterations(maxIterations),
       performedIterations(0) {}
 
@@ -57,20 +57,20 @@ void SparseNewtonSolver::optimize() {
         }
 
         c_task->fillJacobian(m_jacobian);
-        if (m_linearSolver == nullptr) {
-            m_linearSolver = std::make_unique<SparseQR>(m_jacobian);
-            m_linearSolver->qr();
-        } else {
-            m_linearSolver->factorize(m_jacobian);
-        }
-
         const Matrix<> rhs = values * (-1.0);
         Matrix<> step;
         try {
+            if (m_linearSolver == nullptr) {
+                m_linearSolver = std::make_unique<SparseQR>(m_jacobian);
+                m_linearSolver->qr();
+            } else {
+                m_linearSolver->factorize(m_jacobian);
+            }
             step = m_linearSolver->solve(rhs, 0.0);
         } catch (const std::runtime_error&) {
-            step = m_linearSolver->pseudoInverse(linearSolverDamping) * rhs;
+            break;
         }
+        if (!std::isfinite(step.norm())) break;
 
         if (step.norm() < epsilon2) {
             converged = currentError <= errorTolerance;
@@ -86,10 +86,18 @@ void SparseNewtonSolver::optimize() {
             for (size_t i = 0; i < candidate.size(); ++i) {
                 candidate[i] += stepScale * step(i, 0);
             }
-            candidateError = c_task->setError(candidate);
-            if (std::isfinite(candidateError) && candidateError < currentError) {
-                accepted = true;
-                break;
+            if (std::all_of(candidate.begin(), candidate.end(), [](double value) { return std::isfinite(value); })) {
+                try {
+                    candidateError = c_task->setError(candidate);
+                    if (std::isfinite(candidateError) && candidateError < currentError) {
+                        accepted = true;
+                        break;
+                    }
+                } catch (const FunctionDomainError&) {
+                    // The trial left the function domain; reduce the step.
+                } catch (const std::domain_error&) {
+                    // The trial left the function domain; reduce the step.
+                }
             }
             stepScale *= 0.5;
         }

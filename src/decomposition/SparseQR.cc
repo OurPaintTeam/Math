@@ -1405,15 +1405,49 @@ Matrix<> SparseQR::solve(const Matrix<>& b, double damping) const {
     if (b.rows_size() != _A.rows_size()) {
         throw std::invalid_argument("Right-hand side rows must match A rows.");
     }
-    if (_m < _n) {
-        throw std::runtime_error(
-            "solve() currently supports only overdetermined or square systems (m >= n); "
-            "use pseudoInverse() explicitly for underdetermined problems.");
-    }
-    if (_numerical_rank != _n || _leading_numerical_rank != _numerical_rank) {
-        throw std::runtime_error(
-            "solve() currently supports only full column rank QR factors; "
-            "use pseudoInverse() explicitly for rank-deficient problems.");
+    if (_m < _n || _numerical_rank != _n || _leading_numerical_rank != _numerical_rank) {
+        Matrix<> coordinates(_A.cols_size(), b.cols_size());
+
+        // A^T P = Q R. The minimum-norm solution has the form Q [y; 0].
+        SparseQR transposed(_A.transpose());
+        if (!_use_default_threshold) transposed.setPivotThreshold(_pivot_threshold);
+        transposed.qrRankRevealing();
+        const size_t rank = transposed.checkedLeadingRank();
+        if (rank == 0) return coordinates;
+
+        Matrix<> rhs(_A.rows_size(), b.cols_size());
+        const auto& permutation = transposed.colsPermutation();
+        for (size_t i = 0; i < rhs.rows_size(); ++i)
+            for (size_t j = 0; j < rhs.cols_size(); ++j)
+                rhs(i, j) = b(permutation[i], j);
+
+        if (rank == rhs.rows_size()) {
+            // Full row rank: solve R^T y = P^T b by forward substitution.
+            for (size_t i = 0; i < rank; ++i) {
+                for (size_t j = 0; j < rhs.cols_size(); ++j) {
+                    double value = rhs(i, j);
+                    for (size_t p = transposed._r_csc_outer[i]; p < transposed._r_csc_outer[i+1]; ++p) {
+                        const size_t row = transposed._r_csc_inner[p];
+                        if (row < i) value -= transposed._r_csc_val[p] * coordinates(row, j);
+                    }
+                    coordinates(i, j) = value / transposed._r_diag[i];
+                }
+            }
+        } else {
+            // For dependent/inconsistent rows, solve the reduced least-squares problem.
+            transposed.buildSparseRFromCSC();
+            const auto reduced = transposed._R_sparse.getSubmatrix(0, 0, rank, rhs.rows_size()).transpose();
+            SparseQR reducedQR(reduced);
+            if (!_use_default_threshold) reducedQR.setPivotThreshold(_pivot_threshold);
+            reducedQR.qr();
+            if (reducedQR.rank() != rank)
+                throw std::runtime_error("Reduced QR factors lost numerical rank.");
+            const Matrix<> y = reducedQR.solve(rhs, 0.0);
+            for (size_t i = 0; i < rank; ++i)
+                for (size_t j = 0; j < rhs.cols_size(); ++j)
+                    coordinates(i, j) = y(i, j);
+        }
+        return transposed.applyQ(coordinates);
     }
 
     (void)damping;
