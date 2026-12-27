@@ -123,9 +123,12 @@ struct ErrorFunction::State {
         switch (kind) {
             case Equation::FixCoordinate: return x[0] - Jet(target);
             case Equation::PointPointVerticalDistance:
-                return norm(x[3]-x[1], Jet(0)) - Jet(target);
-            case Equation::PointPointHorizontalDistance:
-                return norm(x[2]-x[0], Jet(0)) - Jet(target);
+            case Equation::PointPointHorizontalDistance: {
+                const std::size_t axis = kind == Equation::PointPointVerticalDistance ? 1 : 0;
+                const Jet delta = x[axis+2]-x[axis];
+                // At the cusp, select the positive one-sided derivative of |delta|.
+                return (delta.value < 0 ? Jet(0)-delta : delta) - Jet(target);
+            }
             case Equation::MidpointDifference:
                 return (x[0]-x[2])*Jet(0.5) + (x[1]-x[3])*Jet(0.5);
             case Equation::MidpointCoordinate:

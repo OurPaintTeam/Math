@@ -21,7 +21,15 @@ TEST(PointPointVerticalDistance, BothDirectionsDerivativesAndLiveTargets) {
     EXPECT_THROW(f.setTarget(std::numeric_limits<double>::infinity()), std::invalid_argument);
     y2 = y1;
     EXPECT_DOUBLE_EQ(f.evaluate(), -5);
-    EXPECT_TRUE(std::isfinite(f.gradient().at(&y1)));
+    EXPECT_DOUBLE_EQ(f.gradient().at(&y1), -1);
+    EXPECT_DOUBLE_EQ(f.gradient().at(&y2), 1);
+    EXPECT_DOUBLE_EQ(f.gradient().at(&x1), 0);
+    EXPECT_DOUBLE_EQ(f.gradient().at(&x2), 0);
+    EXPECT_DOUBLE_EQ(f.secondDerivative(&y1, &y2), 0);
+    PointPointVerticalDistanceError reversed({&x2, &y2, &x1, &y1}, 5);
+    EXPECT_DOUBLE_EQ(reversed.evaluate(), f.evaluate());
+    EXPECT_DOUBLE_EQ(reversed.gradient().at(&y2), -1);
+    EXPECT_DOUBLE_EQ(reversed.gradient().at(&y1), 1);
     f.setWeight(0);
     EXPECT_TRUE(f.satisfied(0));
 }
@@ -30,6 +38,9 @@ TEST(PointPointVerticalDistance, SharedCoordinatesAndLargeOffsets) {
     double y = 1e308, x = 1;
     PointPointVerticalDistanceError shared({&x, &y, &x, &y}, 0);
     EXPECT_TRUE(shared.satisfied(0));
+    EXPECT_DOUBLE_EQ(shared.gradient().at(&y), 0);
+    shared.setTarget(2);
+    EXPECT_DOUBLE_EQ(shared.evaluate(), -2);
     EXPECT_DOUBLE_EQ(shared.gradient().at(&y), 0);
     double other = 9e307;
     PointPointVerticalDistanceError large({&x, &y, &x, &other}, 1e307);
