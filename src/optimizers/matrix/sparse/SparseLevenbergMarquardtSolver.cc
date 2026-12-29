@@ -193,14 +193,13 @@ void SparseLMSolver::optimize() {
                 m_linearSolver->factorize(m_dampedNormalMatrix);
             }
 
-            try {
+            if (m_linearSolver->rank() == m_dampedNormalMatrix.cols_size()) {
                 step = m_linearSolver->solve(negativeGradient, 0.0);
                 solved = true;
                 break;
-            } catch (const std::runtime_error&) {
-                lambda *= nu;
-                nu *= 2.0;
             }
+            lambda *= nu;
+            nu *= 2.0;
         }
 
         if (!solved) {

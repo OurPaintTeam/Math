@@ -104,3 +104,48 @@ TEST(SparseQRRankRevealing, ThresholdCanBeChangedWithoutLosingSymbolicStructure)
 }
 
 } // namespace
+
+TEST(SparseQRRankRevealing, MinimumNormUnderdeterminedSystem) {
+    const Matrix<> a{{1, 10}};
+    const Matrix<> b{11};
+    SparseQR qr{SparseMatrix<>(a)};
+    qr.qr();
+    const auto x = qr.solve(b, 0.0);
+    EXPECT_NEAR(x(0, 0), 11.0 / 101, 1e-12);
+    EXPECT_NEAR(x(1, 0), 110.0 / 101, 1e-12);
+    EXPECT_NEAR((a*x)(0, 0), 11, 1e-12);
+}
+
+TEST(SparseQRRankRevealing, MinimumNormRankDeficientLeastSquares) {
+    const Matrix<> a{{1, 2}, {2, 4}, {0, 0}};
+    const Matrix<> b = Matrix<>{3, 7, 5}.transpose();
+    SparseQR qr{SparseMatrix<>(a)};
+    qr.qr();
+    const auto x = qr.solve(b, 0.0);
+    EXPECT_NEAR(x(0, 0), 0.68, 1e-12);
+    EXPECT_NEAR(x(1, 0), 1.36, 1e-12);
+    EXPECT_NEAR((a.transpose()*(a*x-b)).norm(), 0, 1e-12);
+}
+
+TEST(SparseQRRankRevealing, MinimumNormZeroRankReturnsZeroStep) {
+    SparseQR qr{SparseMatrix<>(2, 3)};
+    qr.qr();
+    const auto x = qr.solve(Matrix<>{1, 2}.transpose(), 0.0);
+    EXPECT_EQ(x.rows_size(), 3U);
+    EXPECT_DOUBLE_EQ(x.norm(), 0);
+}
+
+TEST(SparseQRRankRevealing, MinimumNormWithPermutedRowsAndMultipleRightHandSides) {
+    const Matrix<> a{{0, 2, 0}, {1, 0, 1}};
+    const Matrix<> b{{6, 8}, {4, 10}};
+    SparseQR qr{SparseMatrix<>(a)};
+    qr.qr();
+    const auto x = qr.solve(b, 0.0);
+    EXPECT_NEAR(x(0, 0), 2, 1e-12);
+    EXPECT_NEAR(x(1, 0), 3, 1e-12);
+    EXPECT_NEAR(x(2, 0), 2, 1e-12);
+    EXPECT_NEAR(x(0, 1), 5, 1e-12);
+    EXPECT_NEAR(x(1, 1), 4, 1e-12);
+    EXPECT_NEAR(x(2, 1), 5, 1e-12);
+    EXPECT_NEAR((a*x-b).norm(), 0, 1e-12);
+}

@@ -3,6 +3,7 @@
 #include "SparseSystemTask.h"
 #include "sparse/SparseNewtonSolver.h"
 
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -49,4 +50,31 @@ TEST(SparseNewtonSolverTest, ConvergesOnSparseNonlinearSystem) {
     EXPECT_NEAR(result[1], -3.0, 1e-6);
     EXPECT_NEAR(result[2], 4.0, 1e-6);
     EXPECT_NEAR(optimizer.getCurrentError(), 0.0, 1e-8);
+}
+
+TEST(SparseNewtonSolverTest, RankDeficientSystemWithLargeCoefficients) {
+    double xValue = 0, yValue = 0;
+    Variable x(&xValue), y(&yValue);
+    SparseSystemTask task({new Subtraction(
+        new Multiplication(new Constant(1e8), new Addition(x.clone(), y.clone())),
+        new Constant(2e8))}, {&x, &y});
+    SparseNewtonSolver optimizer(30, 1e-10, 1e-12, 1e-8);
+    optimizer.setTask(&task);
+    EXPECT_NO_THROW(optimizer.optimize());
+    EXPECT_TRUE(optimizer.isConverged());
+    EXPECT_TRUE(std::isfinite(xValue));
+    EXPECT_TRUE(std::isfinite(yValue));
+    EXPECT_NEAR(xValue + yValue, 2, 1e-12);
+}
+
+TEST(SparseNewtonSolverTest, ConstantNonzeroResidualFailsWithoutMovingVariables) {
+    double xValue = 4;
+    Variable x(&xValue);
+    SparseSystemTask task({new Constant(1)}, {&x});
+    SparseNewtonSolver optimizer;
+    optimizer.setTask(&task);
+    EXPECT_NO_THROW(optimizer.optimize());
+    EXPECT_FALSE(optimizer.isConverged());
+    EXPECT_DOUBLE_EQ(xValue, 4);
+    EXPECT_DOUBLE_EQ(optimizer.getCurrentError(), 1);
 }

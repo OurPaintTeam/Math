@@ -8,14 +8,13 @@ SparseNewtonGaussSolver::SparseNewtonGaussSolver(int maxIterations,
                                                  double epsilon1,
                                                  double epsilon2,
                                                  double errorTolerance,
-                                                 double linearSolverDamping)
+                                                 double /*linearSolverDamping*/)
     : c_task(nullptr),
       converged(false),
       currentError(0.0),
       epsilon1(epsilon1),
       epsilon2(epsilon2),
       errorTolerance(errorTolerance),
-      linearSolverDamping(linearSolverDamping),
       maxIterations(maxIterations),
       performedIterations(0) {}
 
@@ -50,30 +49,33 @@ void SparseNewtonGaussSolver::optimize() {
             break;
         }
 
-        c_task->linearizationView();
+        const auto [residuals, jacobian] = c_task->linearizationView();
         const Matrix<>& gradient = c_task->normalGradient();
         if (gradient.norm() < epsilon1) {
             converged = currentError <= errorTolerance;
             break;
         }
 
-        c_task->fillApproximateHessian(m_normalMatrix);
-        Matrix<> negativeGradient = gradient * (-1.0);
         if (m_linearSolver == nullptr) {
-            m_linearSolver = std::make_unique<SparseQR>(m_normalMatrix);
+            m_linearSolver = std::make_unique<SparseQR>(jacobian.get());
             m_linearSolver->qr();
         } else {
-            m_linearSolver->factorize(m_normalMatrix);
+            m_linearSolver->factorize(jacobian.get());
         }
-
+        const Matrix<> rhs = residuals.get() * (-1.0);
         Matrix<> step;
-        try {
-            step = m_linearSolver->solve(negativeGradient, 0.0);
-        } catch (const std::runtime_error&) {
-            step = m_linearSolver->pseudoInverse(linearSolverDamping) * negativeGradient;
+        if (m_linearSolver->rank() == jacobian.get().cols_size()) {
+            step = m_linearSolver->solve(rhs, 0.0);
+        } else {
+            try {
+                step = m_linearSolver->solve(rhs, 0.0);
+            } catch (const std::runtime_error&) {
+                // The reduced QR factors can lose numerical rank.
+                break;
+            }
         }
-
-        if (step.norm() < epsilon2) {
+        const double stepNorm = step.norm();
+        if (!std::isfinite(stepNorm) || stepNorm < epsilon2) {
             converged = currentError <= errorTolerance;
             break;
         }
@@ -104,7 +106,7 @@ void SparseNewtonGaussSolver::optimize() {
         currentError = candidateError;
         ++performedIterations;
 
-        if (currentError <= errorTolerance || step.norm() * stepScale < epsilon2) {
+        if (currentError <= errorTolerance || stepNorm * stepScale < epsilon2) {
             converged = currentError <= errorTolerance;
             break;
         }

@@ -27,6 +27,12 @@ set(EIGEN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(MATH_CORE_SOURCES
         src/core/Function.cc
         src/core/ErrorFunctions.cc
+        src/core/Jet.h
+        src/core/BSpline.cc
+        src/core/BSplineBasis.h
+        src/core/RationalBSplineError.cc
+        src/core/EllipseErrors.cc
+        src/core/CurveContinuity.cc
 )
 
 set(MATH_DECOMPOSITION_SOURCES
@@ -37,6 +43,10 @@ set(MATH_DECOMPOSITION_SOURCES
 set(MATH_CORE_HEADERS
         headers/core/Function.h
         headers/core/ErrorFunction.h
+        headers/core/BSpline.h
+        headers/core/RationalBSplineError.h
+        headers/core/EllipseErrors.h
+        headers/core/CurveContinuity.h
 )
 
 set(MATH_LINEAR_ALGEBRA_HEADERS
