@@ -1,5 +1,6 @@
 #include "sparse/SparseNewtonGaussSolver.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -89,10 +90,18 @@ void SparseNewtonGaussSolver::optimize() {
             for (size_t i = 0; i < candidate.size(); ++i) {
                 candidate[i] += stepScale * step(i, 0);
             }
-            candidateError = c_task->setError(candidate);
-            if (std::isfinite(candidateError) && candidateError < currentError) {
-                accepted = true;
-                break;
+            if (std::all_of(candidate.begin(), candidate.end(), [](double value) { return std::isfinite(value); })) {
+                try {
+                    candidateError = c_task->setError(candidate);
+                    if (std::isfinite(candidateError) && candidateError < currentError) {
+                        accepted = true;
+                        break;
+                    }
+                } catch (const FunctionDomainError&) {
+                    // The trial left the function domain; reduce the step.
+                } catch (const std::domain_error&) {
+                    // The trial left the function domain; reduce the step.
+                }
             }
             stepScale *= 0.5;
         }

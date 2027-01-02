@@ -1,5 +1,6 @@
 #include "gtest/gtest.h"
 
+#include "RationalBSplineError.h"
 #include "SparseLSMTask.h"
 #include "sparse/SparseNewtonGaussSolver.h"
 
@@ -128,5 +129,33 @@ TEST(SparseNewtonGaussSolverTest, ReducedFactorRankLossDoesNotThrow) {
     ASSERT_NO_THROW(optimizer.optimize());
     EXPECT_FALSE(optimizer.isConverged());  // The first and last targets are inconsistent.
     EXPECT_LE(optimizer.getCurrentError(), 3.0);
+    EXPECT_EQ(optimizer.getResult(), task.getValues());
+}
+
+TEST(SparseNewtonGaussSolverTest, RejectsSplineTrialsOutsideDomain) {
+    double x0 = 0, x1 = 1.1, x2 = 2.2, x3 = 3;
+    double y0 = 0, y1 = 1.3, y2 = -0.6, y3 = 0.4;
+    double targetX = 3, targetY = 0.4, t = 0.95;
+    const std::vector<double> knots{0, 0, 0, 0, 1, 1, 1, 1};
+    const std::vector<double> weights{1, 0.65, 1.6, 1};
+    Variable argument(&t);
+    SparseLSMTask task({
+        new RationalBSplineError({&targetX, &x0, &x1, &x2, &x3, &t}, 3, knots, weights),
+        new RationalBSplineError({&targetY, &y0, &y1, &y2, &y3, &t}, 3, knots, weights)},
+        {&argument});
+    SparseNewtonGaussSolver optimizer(100, 1e-12, 1e-12, 1e-14);
+    optimizer.setTask(&task);
+    ASSERT_NO_THROW(optimizer.optimize());
+    EXPECT_TRUE(optimizer.isConverged());
+    EXPECT_NEAR(t, 1, 1e-6);
+    EXPECT_LE(t, 1);
+
+    targetX = 4;
+    t = 0.95;
+    optimizer.setTask(&task);
+    ASSERT_NO_THROW(optimizer.optimize());
+    EXPECT_FALSE(optimizer.isConverged());
+    EXPECT_GE(t, 0);
+    EXPECT_LE(t, 1);
     EXPECT_EQ(optimizer.getResult(), task.getValues());
 }
